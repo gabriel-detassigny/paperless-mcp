@@ -75,6 +75,17 @@ class Document(DocumentSummary):
     mime_type: str | None = None
 
 
+class Task(_ApiModel):
+    """A Paperless background task (API v9 shape), e.g. consumption of an upload."""
+
+    task_id: str
+    status: str = Field(description="PENDING, STARTED, SUCCESS, FAILURE or REVOKED.")
+    task_file_name: str | None = None
+    result: str | None = None
+    related_document: int | None = None
+    date_done: datetime | None = None
+
+
 # --------------------------------------------------------------------------- queries
 
 SUMMARY_FIELDS = (
@@ -130,6 +141,33 @@ class DocumentQuery(BaseModel):
         return params
 
 
+class DocumentUpload(BaseModel):
+    """Metadata to apply to an uploaded document (form fields of ``post_document``)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    title: str | None = None
+    correspondent_id: int | None = None
+    document_type_id: int | None = None
+    tag_ids: list[int] = Field(default_factory=list)
+    created: date | None = None
+
+    def to_form_data(self) -> dict[str, str | list[str]]:
+        """Multipart form fields; ``tags`` is repeated once per tag, as Paperless expects."""
+        data: dict[str, str | list[str]] = {}
+        if self.title:
+            data["title"] = self.title
+        if self.correspondent_id is not None:
+            data["correspondent"] = str(self.correspondent_id)
+        if self.document_type_id is not None:
+            data["document_type"] = str(self.document_type_id)
+        if self.tag_ids:
+            data["tags"] = [str(tag_id) for tag_id in self.tag_ids]
+        if self.created is not None:
+            data["created"] = self.created.isoformat()
+        return data
+
+
 # --------------------------------------------------------------------------- tool results
 
 
@@ -152,4 +190,27 @@ class DocumentContent(BaseModel):
     total_chars: int = Field(description="Length of the full OCR text.")
     truncated: bool = Field(
         description="True if more text follows; call again with offset=offset+len(content).",
+    )
+
+
+class UploadAccepted(BaseModel):
+    """Paperless accepted the file and queued it for consumption."""
+
+    task_id: str = Field(description="Pass to get_upload_status to follow processing.")
+    file_name: str
+    size_bytes: int
+    mime_type: str
+
+
+class UploadStatus(BaseModel):
+    """Progress of a document upload's consumption."""
+
+    task_id: str
+    status: str = Field(description="PENDING, STARTED, SUCCESS, FAILURE or REVOKED.")
+    done: bool = Field(description="True once processing finished, successfully or not.")
+    document_id: int | None = Field(
+        default=None, description="ID of the created document, once status is SUCCESS."
+    )
+    message: str | None = Field(
+        default=None, description="Result or error reported by Paperless (e.g. duplicate)."
     )

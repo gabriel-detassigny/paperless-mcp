@@ -9,17 +9,27 @@ from types import TracebackType
 from typing import Any, Self
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from paperless_mcp import __version__
 from paperless_mcp.config import Settings
-from paperless_mcp.models import Correspondent, Document, DocumentQuery, Page, Tag
+from paperless_mcp.models import (
+    Correspondent,
+    Document,
+    DocumentQuery,
+    DocumentUpload,
+    Page,
+    Tag,
+    Task,
+)
+from paperless_mcp.uploads import UploadFile
 
 API_VERSION = 9
 """Pinned Paperless REST API version.
 
 v9 is served by Paperless-ngx 2.16+ and 3.x, and its tag/correspondent/document
-shapes match v10 for every field this client reads. Bump deliberately.
+shapes match v10 for every field this client reads. Moving to v10 changes the
+tasks endpoint (paginated, renamed fields): update ``get_task`` with it.
 """
 
 _LIST_PAGE_SIZE = 100
@@ -102,15 +112,42 @@ class PaperlessClient:
 
     async def search_documents(self, query: DocumentQuery) -> Page[Document]:
         """One page of documents matching ``query``, without OCR text."""
-        data = await self._get_json("api/documents/", params=query.to_params())
+        data = await self._request_json("GET", "api/documents/", params=query.to_params())
         return _parse(Page[Document], data)
 
     async def get_document(self, document_id: int) -> Document:
         """A single document including its full OCR text."""
-        data = await self._get_json(
-            f"api/documents/{document_id}/", not_found=f"Document {document_id} not found."
+        data = await self._request_json(
+            "GET", f"api/documents/{document_id}/", not_found=f"Document {document_id} not found."
         )
         return _parse(Document, data)
+
+    async def upload_document(self, file: UploadFile, metadata: DocumentUpload) -> str:
+        """Upload a validated local file; returns the consumption task's UUID.
+
+        The file is streamed as ``multipart/form-data``, never loaded whole
+        into memory. Paperless processes it asynchronously: poll ``get_task``.
+        """
+        with file.path.open("rb") as handle:
+            data = await self._request_json(
+                "POST",
+                "api/documents/post_document/",
+                data=metadata.to_form_data(),
+                files={"document": (file.path.name, handle, file.mime_type)},
+            )
+        if not isinstance(data, str) or not data:
+            raise PaperlessResponseError("Paperless-ngx did not return a task ID for the upload.")
+        return data
+
+    async def get_task(self, task_id: str) -> Task:
+        """Status of a background task, such as the consumption of an upload."""
+        data = await self._request_json("GET", "api/tasks/", params={"task_id": task_id})
+        tasks = _parse(_TASK_LIST, data)
+        if not tasks:
+            raise PaperlessNotFoundError(
+                f"No task {task_id} found. It may not be registered yet: retry in a few seconds."
+            )
+        return tasks[0]
 
     # ----------------------------------------------------------------------- plumbing
 
@@ -125,8 +162,8 @@ class PaperlessClient:
         items: list[M] = []
         page_number = 1
         while True:
-            data = await self._get_json(
-                path, params={**params, "page": page_number, "page_size": _LIST_PAGE_SIZE}
+            data = await self._request_json(
+                "GET", path, params={**params, "page": page_number, "page_size": _LIST_PAGE_SIZE}
             )
             page = _parse(Page[model], data)  # type: ignore[valid-type]
             items.extend(page.results)
@@ -134,14 +171,17 @@ class PaperlessClient:
                 return items
             page_number += 1
 
-    async def _get_json(
+    async def _request_json(
         self,
+        method: str,
         path: str,
-        params: dict[str, str | int] | None = None,
+        *,
         not_found: str = "Paperless-ngx API endpoint not found: check PAPERLESS_URL.",
+        **kwargs: Any,
     ) -> Any:
+        """Send a request; map transport failures and error statuses; decode JSON."""
         try:
-            response = await self._http.get(path, params=params)
+            response = await self._http.request(method, path, **kwargs)
         except httpx.TimeoutException as exc:
             raise PaperlessConnectionError("Timed out waiting for Paperless-ngx.") from exc
         except httpx.TransportError as exc:
@@ -158,13 +198,17 @@ class PaperlessClient:
             ) from exc
 
 
+_TASK_LIST = TypeAdapter(list[Task])
+
+
 def _name_filter(name_contains: str | None) -> dict[str, str | int]:
     return {"name__icontains": name_contains} if name_contains else {}
 
 
-def _parse[M: BaseModel](model: type[M], data: Any) -> M:
+def _parse[M](model: type[M] | TypeAdapter[M], data: Any) -> M:
+    adapter = model if isinstance(model, TypeAdapter) else TypeAdapter(model)
     try:
-        return model.model_validate(data)
+        return adapter.validate_python(data)
     except ValidationError as exc:
         raise PaperlessResponseError(
             f"Unexpected response shape from Paperless-ngx ({exc.error_count()} validation errors)."

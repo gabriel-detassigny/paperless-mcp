@@ -5,6 +5,7 @@ groups must be entered and exited in the same task, and pytest-asyncio runs
 async-fixture setup and teardown in different tasks.
 """
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -14,14 +15,20 @@ from mcp.server.mcpserver import MCPServer
 from mcp_types import CallToolResult, TextContent
 
 from paperless_mcp import __version__
-from paperless_mcp.client import PaperlessClient
 from paperless_mcp.config import Settings
-from paperless_mcp.server import SERVER_NAME, create_server, main
+from paperless_mcp.server import SERVER_NAME, AppState, create_server, main
 from tests.conftest import TOKEN, document, page, tag
 
-TOOL_NAMES = {"list_tags", "list_correspondents", "search_documents", "get_document_content"}
+READ_ONLY_TOOLS = {
+    "list_tags",
+    "list_correspondents",
+    "search_documents",
+    "get_document_content",
+    "get_upload_status",
+}
+TASK_ID = "1f2e3d4c-0000-4000-8000-000000000000"
 
-type Server = MCPServer[PaperlessClient]
+type Server = MCPServer[AppState]
 
 
 @pytest.fixture
@@ -58,13 +65,16 @@ async def test_handshake_and_tool_listing(server: Server) -> None:
         assert mcp.server_info.version == __version__
         tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
 
-    assert set(tools) == TOOL_NAMES
+    assert set(tools) == {*READ_ONLY_TOOLS, "upload_document"}
     for tool in tools.values():
         assert tool.description
         assert "ctx" not in tool.input_schema["properties"]  # Context must not leak to the LLM
         assert tool.annotations is not None
-        assert tool.annotations.read_only_hint is True
+        assert tool.annotations.read_only_hint is (tool.name in READ_ONLY_TOOLS)
         assert tool.output_schema is not None
+    upload = tools["upload_document"].annotations
+    assert upload is not None
+    assert upload.destructive_hint is False
     assert tools["get_document_content"].input_schema["required"] == ["document_id"]
 
 
@@ -173,6 +183,118 @@ async def test_invalid_arguments_are_rejected(
     server: Server, tool: str, arguments: dict[str, Any]
 ) -> None:
     result = await call(server, tool, arguments)
+
+    assert result.is_error
+
+
+# --------------------------------------------------------------------------- uploads
+
+
+@pytest.fixture
+def inbox(tmp_path: Path) -> Path:
+    directory = tmp_path / "inbox"
+    directory.mkdir()
+    return directory.resolve()
+
+
+@pytest.fixture
+def upload_server(settings: Settings, inbox: Path) -> Server:
+    return create_server(settings.model_copy(update={"allowed_upload_dir": inbox}))
+
+
+async def test_instructions_name_the_upload_dir(upload_server: Server, inbox: Path) -> None:
+    async with Client(upload_server) as mcp:
+        assert mcp.instructions is not None
+        assert f"it must be inside {inbox}" in mcp.instructions
+
+
+async def test_upload_document(
+    upload_server: Server, inbox: Path, paperless_api: respx.MockRouter
+) -> None:
+    (inbox / "invoice.pdf").write_bytes(b"%PDF-1.7 fake")
+    route = paperless_api.post("/api/documents/post_document/").respond(json=TASK_ID)
+
+    result = await call(
+        upload_server,
+        "upload_document",
+        {"file_path": str(inbox / "invoice.pdf"), "title": "ACME", "tag_ids": [1, 2]},
+    )
+
+    assert structured(result) == {
+        "task_id": TASK_ID,
+        "file_name": "invoice.pdf",
+        "size_bytes": 13,
+        "mime_type": "application/pdf",
+    }
+    assert b'name="title"\r\n\r\nACME' in route.calls.last.request.content
+
+
+@pytest.mark.usefixtures("paperless_api")  # an upload attempt would hit an unmocked route
+async def test_upload_outside_allowed_dir_never_reaches_paperless(
+    upload_server: Server, tmp_path: Path
+) -> None:
+    secret = tmp_path / "secret.pdf"
+    secret.write_bytes(b"%PDF-1.7 fake")
+
+    result = await call(upload_server, "upload_document", {"file_path": str(secret)})
+
+    assert "outside the allowed upload directory" in error_text(result)
+
+
+def task_payload(status: str, related_document: int | None, result: str | None) -> dict[str, Any]:
+    return {
+        "task_id": TASK_ID,
+        "task_file_name": "invoice.pdf",
+        "status": status,
+        "result": result,
+        "related_document": related_document,
+        "date_done": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            task_payload("STARTED", None, None),
+            {"status": "STARTED", "done": False, "document_id": None, "message": None},
+        ),
+        (
+            task_payload("SUCCESS", 42, "Success. New document id 42 created"),
+            {
+                "status": "SUCCESS",
+                "done": True,
+                "document_id": 42,
+                "message": "Success. New document id 42 created",
+            },
+        ),
+        (
+            task_payload("FAILURE", None, "Not consuming: It is a duplicate of document #7"),
+            {
+                "status": "FAILURE",
+                "done": True,
+                "document_id": None,
+                "message": "Not consuming: It is a duplicate of document #7",
+            },
+        ),
+    ],
+)
+async def test_get_upload_status(
+    server: Server,
+    paperless_api: respx.MockRouter,
+    payload: dict[str, Any],
+    expected: dict[str, Any],
+) -> None:
+    paperless_api.get("/api/tasks/", params={"task_id": TASK_ID}).respond(json=[payload])
+
+    result = await call(server, "get_upload_status", {"task_id": TASK_ID})
+
+    assert structured(result) == {"task_id": TASK_ID, **expected}
+
+
+@pytest.mark.usefixtures("paperless_api")
+async def test_get_upload_status_rejects_non_uuid(server: Server) -> None:
+    result = await call(server, "get_upload_status", {"task_id": "../../admin"})
 
     assert result.is_error
 

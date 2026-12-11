@@ -8,8 +8,10 @@ schemas, descriptions the LLM reads, and error translation.
 import sys
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from datetime import date
 from typing import Annotated, Any
+from uuid import UUID
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -24,8 +26,12 @@ from paperless_mcp.models import (
     DocumentContent,
     DocumentQuery,
     DocumentSearchResult,
+    DocumentUpload,
     Tag,
+    UploadAccepted,
+    UploadStatus,
 )
+from paperless_mcp.uploads import SUPPORTED_TYPES, UploadValidationError, validate_upload
 
 SERVER_NAME = "paperless-mcp"
 
@@ -34,13 +40,29 @@ Tools for a Paperless-ngx document archive.
 - Tags, correspondents and document types are referenced by integer ID. Call list_tags and \
 list_correspondents to map names to IDs before filtering; never guess IDs.
 - search_documents returns compact summaries without document text. Use get_document_content \
-to read a document's OCR text (paginate long documents with offset)."""
+to read a document's OCR text (paginate long documents with offset).
+- upload_document takes an absolute local file path ({upload_rule}). Paperless processes \
+uploads in the background: poll get_upload_status with the returned task_id until done is \
+true, then use the document_id it reports."""
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+CREATES = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
+)
+_FINISHED_STATUSES = frozenset({"SUCCESS", "FAILURE", "REVOKED"})
+
+
+@dataclass(frozen=True, slots=True)
+class AppState:
+    """Per-server state created by the lifespan and shared by all tools."""
+
+    client: PaperlessClient
+    settings: Settings
+
 
 # A plain alias, not a PEP 695 `type` statement: the SDK detects Context params by annotation
 # and does not unwrap TypeAliasType, so `ctx` would leak into the tool input schema.
-PaperlessContext = Context[PaperlessClient, Any]
+PaperlessContext = Context[AppState, Any]
 
 
 # --------------------------------------------------------------------------- tools
@@ -144,12 +166,70 @@ async def get_document_content(
     )
 
 
+async def upload_document(
+    ctx: PaperlessContext,
+    file_path: Annotated[
+        str,
+        Field(description=f"Absolute path of a local {SUPPORTED_TYPES} file to upload."),
+    ],
+    title: Annotated[
+        str | None, Field(description="Document title. Omit to let Paperless decide.")
+    ] = None,
+    correspondent_id: Annotated[int | None, Field(description="Correspondent ID.")] = None,
+    document_type_id: Annotated[int | None, Field(description="Document type ID.")] = None,
+    tag_ids: Annotated[list[int] | None, Field(description="Tag IDs to assign.")] = None,
+    created: Annotated[
+        date | None, Field(description="Document date (e.g. invoice date), YYYY-MM-DD.")
+    ] = None,
+) -> UploadAccepted:
+    """Upload a local PDF or image to Paperless with optional metadata. Processing (OCR,
+    matching) happens in the background: follow it with get_upload_status."""
+    state = _state(ctx)
+    try:
+        file = validate_upload(file_path, state.settings.allowed_upload_dir)
+    except UploadValidationError as exc:
+        raise ToolError(str(exc)) from exc
+
+    metadata = DocumentUpload(
+        title=title,
+        correspondent_id=correspondent_id,
+        document_type_id=document_type_id,
+        tag_ids=tag_ids or [],
+        created=created,
+    )
+    with _tool_errors():
+        task_id = await state.client.upload_document(file, metadata)
+    return UploadAccepted(
+        task_id=task_id, file_name=file.path.name, size_bytes=file.size, mime_type=file.mime_type
+    )
+
+
+async def get_upload_status(
+    ctx: PaperlessContext,
+    task_id: Annotated[UUID, Field(description="task_id returned by upload_document.")],
+) -> UploadStatus:
+    """Check whether an uploaded document has been processed and get its document ID."""
+    with _tool_errors():
+        task = await _client(ctx).get_task(str(task_id))
+    return UploadStatus(
+        task_id=task.task_id,
+        status=task.status,
+        done=task.status in _FINISHED_STATUSES,
+        document_id=task.related_document,
+        message=task.result,
+    )
+
+
 # --------------------------------------------------------------------------- wiring
 
 
-def _client(ctx: PaperlessContext) -> PaperlessClient:
-    """The PaperlessClient opened by the server lifespan."""
+def _state(ctx: PaperlessContext) -> AppState:
+    """The state opened by the server lifespan."""
     return ctx.request_context.lifespan_context
+
+
+def _client(ctx: PaperlessContext) -> PaperlessClient:
+    return _state(ctx).client
 
 
 @contextmanager
@@ -161,26 +241,35 @@ def _tool_errors() -> Iterator[None]:
         raise ToolError(str(exc)) from exc
 
 
-def create_server(settings: Settings) -> MCPServer[PaperlessClient]:
+def create_server(settings: Settings) -> MCPServer[AppState]:
     """Build a configured MCP server.
 
     The Paperless client is created in the server *lifespan*: opened once when
-    a transport session starts, closed on shutdown, and shared by every tool.
+    the server starts, closed on shutdown, and shared by every tool.
     """
 
     @asynccontextmanager
-    async def lifespan(_: MCPServer[PaperlessClient]) -> AsyncIterator[PaperlessClient]:
+    async def lifespan(_: MCPServer[AppState]) -> AsyncIterator[AppState]:
         async with PaperlessClient.from_settings(settings) as client:
-            yield client
+            yield AppState(client=client, settings=settings)
 
-    server: MCPServer[PaperlessClient] = MCPServer(
+    upload_dir = settings.allowed_upload_dir
+    upload_rule = f"it must be inside {upload_dir}" if upload_dir else "PDF or image"
+    server: MCPServer[AppState] = MCPServer(
         name=SERVER_NAME,
         version=__version__,
-        instructions=INSTRUCTIONS,
+        instructions=INSTRUCTIONS.format(upload_rule=upload_rule),
         lifespan=lifespan,
     )
-    for tool in (list_tags, list_correspondents, search_documents, get_document_content):
+    for tool in (
+        list_tags,
+        list_correspondents,
+        search_documents,
+        get_document_content,
+        get_upload_status,
+    ):
         server.add_tool(tool, annotations=READ_ONLY)
+    server.add_tool(upload_document, annotations=CREATES)
     return server
 
 
@@ -193,4 +282,10 @@ def main() -> None:
         print(f"paperless-mcp: invalid configuration\n{exc}", file=sys.stderr)
         raise SystemExit(2) from exc
 
+    if settings.allowed_upload_dir is None:
+        print(
+            "paperless-mcp: warning: PAPERLESS_ALLOWED_UPLOAD_DIR is not set; "
+            "upload_document accepts PDFs and images from anywhere this user can read.",
+            file=sys.stderr,
+        )
     create_server(settings).run(transport="stdio")

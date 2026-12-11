@@ -3,6 +3,10 @@
 import re
 from collections.abc import AsyncIterator
 from datetime import date
+from email import policy
+from email.message import EmailMessage
+from email.parser import BytesParser
+from pathlib import Path
 
 import httpx
 import pytest
@@ -18,7 +22,8 @@ from paperless_mcp.client import (
     PaperlessResponseError,
 )
 from paperless_mcp.config import Settings
-from paperless_mcp.models import DocumentQuery
+from paperless_mcp.models import DocumentQuery, DocumentUpload
+from paperless_mcp.uploads import validate_upload
 from tests.conftest import TOKEN, document, page, tag
 
 
@@ -279,3 +284,126 @@ async def test_unexpected_shape_raises(
 
     with pytest.raises(PaperlessResponseError, match="Unexpected response shape"):
         await client.get_document(7)
+
+
+# --------------------------------------------------------------------------- uploads & tasks
+
+
+async def test_upload_document_sends_multipart_form(
+    client: PaperlessClient, paperless_api: respx.MockRouter, tmp_path: Path
+) -> None:
+    pdf = tmp_path / "invoice.pdf"
+    pdf.write_bytes(b"%PDF-1.7 fake")
+    route = paperless_api.post("/api/documents/post_document/").respond(
+        json="1f2e3d4c-0000-4000-8000-000000000000"
+    )
+    metadata = DocumentUpload(
+        title="ACME invoice",
+        correspondent_id=3,
+        document_type_id=4,
+        tag_ids=[1, 2],
+        created=date(2026, 9, 15),
+    )
+
+    task_id = await client.upload_document(validate_upload(pdf, None), metadata)
+
+    assert task_id == "1f2e3d4c-0000-4000-8000-000000000000"
+    request = route.calls.last.request
+    assert request.headers["Content-Type"].startswith("multipart/form-data; boundary=")
+    assert parse_multipart(request) == {
+        "title": [("ACME invoice", None, None)],
+        "correspondent": [("3", None, None)],
+        "document_type": [("4", None, None)],
+        "tags": [("1", None, None), ("2", None, None)],
+        "created": [("2026-09-15", None, None)],
+        "document": [("%PDF-1.7 fake", "invoice.pdf", "application/pdf")],
+    }
+
+
+async def test_upload_document_omits_unset_metadata(
+    client: PaperlessClient, paperless_api: respx.MockRouter, tmp_path: Path
+) -> None:
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"%PDF-1.7 fake")
+    route = paperless_api.post("/api/documents/post_document/").respond(json="task-uuid")
+
+    await client.upload_document(validate_upload(pdf, None), DocumentUpload())
+
+    assert set(parse_multipart(route.calls.last.request)) == {"document"}
+
+
+async def test_upload_document_rejected_by_paperless(
+    client: PaperlessClient, paperless_api: respx.MockRouter, tmp_path: Path
+) -> None:
+    pdf = tmp_path / "invoice.pdf"
+    pdf.write_bytes(b"%PDF-1.7 fake")
+    paperless_api.post("/api/documents/post_document/").respond(
+        400, json={"tags": ['Invalid pk "99" - object does not exist.']}
+    )
+
+    with pytest.raises(PaperlessResponseError, match=r"HTTP 400.*Invalid pk \"99\""):
+        await client.upload_document(validate_upload(pdf, None), DocumentUpload(tag_ids=[99]))
+
+
+async def test_upload_document_requires_task_id(
+    client: PaperlessClient, paperless_api: respx.MockRouter, tmp_path: Path
+) -> None:
+    pdf = tmp_path / "invoice.pdf"
+    pdf.write_bytes(b"%PDF-1.7 fake")
+    paperless_api.post("/api/documents/post_document/").respond(json={"unexpected": True})
+
+    with pytest.raises(PaperlessResponseError, match="did not return a task ID"):
+        await client.upload_document(validate_upload(pdf, None), DocumentUpload())
+
+
+async def test_get_task(client: PaperlessClient, paperless_api: respx.MockRouter) -> None:
+    route = paperless_api.get("/api/tasks/", params={"task_id": "abc"}).respond(
+        json=[
+            {
+                "id": 12,
+                "task_id": "abc",
+                "task_name": "consume_file",
+                "task_file_name": "invoice.pdf",
+                "type": "manual_task",
+                "status": "SUCCESS",
+                "date_created": "2026-12-11T10:00:00Z",
+                "date_done": "2026-12-11T10:00:09Z",
+                "result": "Success. New document id 42 created",
+                "acknowledged": False,
+                "related_document": 42,
+                "duplicate_documents": [],
+                "owner": 1,
+            }
+        ]
+    )
+
+    task = await client.get_task("abc")
+
+    assert route.called
+    assert (task.status, task.related_document) == ("SUCCESS", 42)
+
+
+async def test_get_task_unknown(client: PaperlessClient, paperless_api: respx.MockRouter) -> None:
+    paperless_api.get("/api/tasks/").respond(json=[])
+
+    with pytest.raises(PaperlessNotFoundError, match="No task abc found"):
+        await client.get_task("abc")
+
+
+def parse_multipart(request: httpx.Request) -> dict[str, list[tuple[str, str | None, str | None]]]:
+    """Decode a multipart body into {field: [(value, filename, content_type), ...]}."""
+    message = BytesParser(policy=policy.HTTP).parsebytes(
+        b"Content-Type: " + request.headers["Content-Type"].encode() + b"\r\n\r\n" + request.content
+    )
+    assert isinstance(message, EmailMessage)
+    fields: dict[str, list[tuple[str, str | None, str | None]]] = {}
+    for part in message.iter_parts():
+        assert isinstance(part, EmailMessage)
+        name = part.get_param("name", header="content-disposition")
+        assert isinstance(name, str)
+        filename = part.get_filename()
+        content_type = part.get_content_type() if filename else None
+        payload = part.get_payload(decode=True)
+        assert isinstance(payload, bytes)
+        fields.setdefault(name, []).append((payload.decode(), filename, content_type))
+    return fields

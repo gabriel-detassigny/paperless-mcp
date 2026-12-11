@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "paperless": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/paperless-mcp", "paperless-mcp"],
+      "env": {
+        "PAPERLESS_URL": "${PAPERLESS_URL}",
+        "PAPERLESS_TOKEN": "${PAPERLESS_TOKEN}",
+        "PAPERLESS_ALLOWED_UPLOAD_DIR": "${HOME}/mcp-inbox"
+      }
+    }
+  }
+}
