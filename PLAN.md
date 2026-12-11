@@ -38,4 +38,9 @@ I self-host **Paperless-ngx** at home and use **Claude Code** as my MCP host alo
 - Add MCP **Resources** (e.g., `paperless://metadata/overview` exposing tags/correspondents as attachable context).
 - Add safe mutation tools (`update_document` via `PATCH /api/documents/{id}/`) with explicit parameter validation.
 - Support **Streamable HTTP** transport (`--transport streamable-http`) + multi-stage `Dockerfile` so the same server pattern can be deployed remotely in B2B client VPCs.
+- **Multi-user remote deployments** (a shared server breaks assumptions that hold under stdio, where each user runs their own process with their own env):
+  - **Per-user authentication:** protect the HTTP endpoint with MCP's OAuth 2.1 authorization (server acts as a resource server validating bearer tokens).
+  - **Per-user Paperless identity:** map each authenticated user to their own Paperless credentials stored server-side, so document ownership, permissions and audit trail are preserved. Never pass the client's MCP token through to Paperless (forbidden by the spec); never share one `PAPERLESS_TOKEN` across users.
+  - **Disable path-based `upload_document` under HTTP by default:** `file_path` resolves on the *server's* filesystem, not the user's machine, and a shared staging folder would let users upload each other's files. Keep it for stdio.
+  - **Pre-signed upload flow for remote uploads:** `create_upload(metadata)` → `{upload_id, upload_url}` (short-lived, bound to the authenticated user) → client sends bytes out-of-band (e.g. `curl -T file <upload_url>`) → `finalize_upload(upload_id)` forwards to Paperless as that user. File bytes never pass through the LLM or tool arguments.
 - Finalize `README.md` (architecture diagram, setup guide, security notes, license) for public GitHub release.
