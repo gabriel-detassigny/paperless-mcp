@@ -89,3 +89,12 @@ def test_settings_are_immutable() -> None:
 
     with pytest.raises(ValidationError):
         settings.token = "changed"  # type: ignore[misc, assignment]
+
+
+@pytest.mark.usefixtures("base_env")
+def test_timeout_defaults_and_validates(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings().timeout == 30.0
+
+    monkeypatch.setenv("PAPERLESS_TIMEOUT", "0")
+    with pytest.raises(ValidationError, match="timeout"):
+        Settings()

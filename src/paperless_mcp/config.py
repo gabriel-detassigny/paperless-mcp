@@ -38,6 +38,12 @@ class Settings(BaseSettings):
         ),
     )
 
+    timeout: float = Field(
+        default=30.0,
+        gt=0,
+        description="Timeout in seconds for each HTTP request to Paperless-ngx.",
+    )
+
     @field_validator("allowed_upload_dir")
     @classmethod
     def _resolve_upload_dir(cls, value: Path | None) -> Path | None:

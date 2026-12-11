@@ -1,0 +1,215 @@
+"""Async HTTP client for the Paperless-ngx REST API.
+
+Knows nothing about MCP: it speaks HTTP, returns domain models from
+``models.py`` and raises ``PaperlessError`` subclasses with messages that are
+safe to show to an LLM (they never contain the API token).
+"""
+
+from types import TracebackType
+from typing import Any, Self
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from paperless_mcp import __version__
+from paperless_mcp.config import Settings
+from paperless_mcp.models import Correspondent, Document, DocumentQuery, Page, Tag
+
+API_VERSION = 9
+"""Pinned Paperless REST API version.
+
+v9 is served by Paperless-ngx 2.16+ and 3.x, and its tag/correspondent/document
+shapes match v10 for every field this client reads. Bump deliberately.
+"""
+
+_LIST_PAGE_SIZE = 100
+_MAX_DETAIL_CHARS = 300
+
+
+class PaperlessError(Exception):
+    """Base class for all errors raised by ``PaperlessClient``."""
+
+
+class PaperlessConnectionError(PaperlessError):
+    """Paperless could not be reached (DNS, refused connection, timeout, TLS...)."""
+
+
+class PaperlessResponseError(PaperlessError):
+    """Paperless answered with an unexpected HTTP status or an unparseable body."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class PaperlessAuthError(PaperlessResponseError):
+    """401/403: the token is invalid or lacks permission."""
+
+
+class PaperlessNotFoundError(PaperlessResponseError):
+    """404: the requested object does not exist (or is not visible to this token)."""
+
+
+class PaperlessClient:
+    """Thin, typed wrapper around the Paperless-ngx REST API.
+
+    Takes an already configured ``httpx.AsyncClient`` (dependency injection);
+    use :meth:`from_settings` to build one with auth and version headers.
+    Use as an async context manager so the connection pool is closed.
+    """
+
+    def __init__(self, http: httpx.AsyncClient) -> None:
+        self._http = http
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> Self:
+        http = httpx.AsyncClient(
+            base_url=str(settings.url),
+            headers={
+                "Authorization": f"Token {settings.token.get_secret_value()}",
+                "Accept": f"application/json; version={API_VERSION}",
+                "User-Agent": f"paperless-mcp/{__version__}",
+            },
+            timeout=settings.timeout,
+        )
+        return cls(http)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    # ----------------------------------------------------------------------- endpoints
+
+    async def list_tags(self, name_contains: str | None = None) -> list[Tag]:
+        """All tags visible to the token, optionally filtered by a name substring."""
+        return await self._list_all("api/tags/", Tag, _name_filter(name_contains))
+
+    async def list_correspondents(self, name_contains: str | None = None) -> list[Correspondent]:
+        """All correspondents visible to the token, optionally filtered by a name substring."""
+        return await self._list_all(
+            "api/correspondents/", Correspondent, _name_filter(name_contains)
+        )
+
+    async def search_documents(self, query: DocumentQuery) -> Page[Document]:
+        """One page of documents matching ``query``, without OCR text."""
+        data = await self._get_json("api/documents/", params=query.to_params())
+        return _parse(Page[Document], data)
+
+    async def get_document(self, document_id: int) -> Document:
+        """A single document including its full OCR text."""
+        data = await self._get_json(
+            f"api/documents/{document_id}/", not_found=f"Document {document_id} not found."
+        )
+        return _parse(Document, data)
+
+    # ----------------------------------------------------------------------- plumbing
+
+    async def _list_all[M: BaseModel](
+        self, path: str, model: type[M], params: dict[str, str | int]
+    ) -> list[M]:
+        """Fetch every page of a list endpoint.
+
+        Paginates by page number rather than following the absolute ``next``
+        URL, which can point at the wrong scheme/host behind a reverse proxy.
+        """
+        items: list[M] = []
+        page_number = 1
+        while True:
+            data = await self._get_json(
+                path, params={**params, "page": page_number, "page_size": _LIST_PAGE_SIZE}
+            )
+            page = _parse(Page[model], data)  # type: ignore[valid-type]
+            items.extend(page.results)
+            if page.next is None or not page.results:
+                return items
+            page_number += 1
+
+    async def _get_json(
+        self,
+        path: str,
+        params: dict[str, str | int] | None = None,
+        not_found: str = "Paperless-ngx API endpoint not found: check PAPERLESS_URL.",
+    ) -> Any:
+        try:
+            response = await self._http.get(path, params=params)
+        except httpx.TimeoutException as exc:
+            raise PaperlessConnectionError("Timed out waiting for Paperless-ngx.") from exc
+        except httpx.TransportError as exc:
+            raise PaperlessConnectionError(
+                f"Could not connect to Paperless-ngx: {type(exc).__name__}."
+            ) from exc
+
+        _raise_for_status(response, not_found)
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise PaperlessResponseError(
+                "Paperless-ngx returned a non-JSON response.", response.status_code
+            ) from exc
+
+
+def _name_filter(name_contains: str | None) -> dict[str, str | int]:
+    return {"name__icontains": name_contains} if name_contains else {}
+
+
+def _parse[M: BaseModel](model: type[M], data: Any) -> M:
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        raise PaperlessResponseError(
+            f"Unexpected response shape from Paperless-ngx ({exc.error_count()} validation errors)."
+        ) from exc
+
+
+def _raise_for_status(response: httpx.Response, not_found: str) -> None:
+    status = response.status_code
+    if response.is_success:
+        return
+    detail = _error_detail(response)
+    suffix = f" Server said: {detail}" if detail else ""
+    if status == httpx.codes.UNAUTHORIZED:
+        raise PaperlessAuthError(
+            "Authentication with Paperless-ngx failed: check PAPERLESS_TOKEN." + suffix, status
+        )
+    if status == httpx.codes.FORBIDDEN:
+        raise PaperlessAuthError(
+            "The Paperless-ngx token lacks permission for this action." + suffix, status
+        )
+    if status == httpx.codes.NOT_FOUND:
+        raise PaperlessNotFoundError(not_found, status)
+    if status == httpx.codes.NOT_ACCEPTABLE:
+        raise PaperlessResponseError(
+            f"This Paperless-ngx server does not support API version {API_VERSION}"
+            " (requires Paperless-ngx 2.16 or newer)." + suffix,
+            status,
+        )
+    if status >= httpx.codes.INTERNAL_SERVER_ERROR:
+        raise PaperlessResponseError(f"Paperless-ngx server error (HTTP {status}).", status)
+    raise PaperlessResponseError(
+        f"Paperless-ngx rejected the request (HTTP {status}).{suffix}", status
+    )
+
+
+def _error_detail(response: httpx.Response) -> str:
+    """Extract DRF's ``{"detail": ...}`` (or a field-error dict) for the error message."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    if isinstance(body, dict) and isinstance(body.get("detail"), str):
+        text = str(body["detail"])
+    elif isinstance(body, dict | list):
+        text = str(body)
+    else:
+        return ""
+    return text[:_MAX_DETAIL_CHARS]
