@@ -69,7 +69,7 @@ async def test_handshake_and_tool_listing(server: Server) -> None:
         assert mcp.server_info.version == __version__
         tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
 
-    assert set(tools) == {*READ_ONLY_TOOLS, "upload_document"}
+    assert set(tools) == {*READ_ONLY_TOOLS, "upload_document", "update_document"}
     for tool in tools.values():
         assert tool.description
         assert "ctx" not in tool.input_schema["properties"]  # Context must not leak to the LLM
@@ -79,6 +79,9 @@ async def test_handshake_and_tool_listing(server: Server) -> None:
     upload = tools["upload_document"].annotations
     assert upload is not None
     assert upload.destructive_hint is False
+    update = tools["update_document"].annotations
+    assert update is not None
+    assert (update.destructive_hint, update.idempotent_hint) == (True, True)
     assert tools["get_document_content"].input_schema["required"] == ["document_id"]
 
 
@@ -432,3 +435,103 @@ def test_main_exits_cleanly_on_invalid_config(capsys: pytest.CaptureFixture[str]
     captured = capsys.readouterr()
     assert captured.out == ""  # stdout must stay clean: it is the JSON-RPC channel
     assert "invalid configuration" in captured.err
+
+
+# --------------------------------------------------------------------------- updates
+
+
+async def test_update_document(server: Server, paperless_api: respx.MockRouter) -> None:
+    mock_metadata(paperless_api)
+    paperless_api.get("/api/documents/7/").respond(
+        json=document(7, title="Scan 0042", correspondent=None, document_type=None, tags=[])
+    )
+    patch = paperless_api.patch("/api/documents/7/").respond(
+        json=document(7, title="Hosting invoice", correspondent=2, document_type=None, tags=[1])
+    )
+
+    result = await call(
+        server,
+        "update_document",
+        {"document_id": 7, "title": "Hosting invoice", "correspondent_id": 2, "add_tag_ids": [1]},
+    )
+
+    data = structured(result)
+    assert json.loads(patch.calls.last.request.content) == {
+        "title": "Hosting invoice",
+        "correspondent": 2,
+        "tags": [1],
+    }
+    assert data["changes"] == [
+        'title: "Scan 0042" -> "Hosting invoice"',
+        "correspondent: none -> ACME (2)",
+        "tags: +Tax (1)",
+    ]
+    assert data["document"]["tags"] == [{"id": 1, "name": "Tax"}]
+
+
+async def test_update_reports_what_paperless_stored(
+    server: Server, paperless_api: respx.MockRouter
+) -> None:
+    mock_metadata(paperless_api)
+    paperless_api.get("/api/documents/7/").respond(json=document(7, correspondent=None, tags=[]))
+    # Paperless v3 also assigns a tag's parent tags: report the result, not the request.
+    paperless_api.patch("/api/documents/7/").respond(
+        json=document(7, correspondent=None, tags=[1, 5])
+    )
+
+    data = structured(await call(server, "update_document", {"document_id": 7, "add_tag_ids": [1]}))
+
+    assert data["changes"] == ["tags: +Tax (1), +#5"]
+
+
+async def test_update_that_changes_nothing_skips_the_write(
+    server: Server, paperless_api: respx.MockRouter
+) -> None:
+    mock_metadata(paperless_api)
+    paperless_api.get("/api/documents/7/").respond(json=document(7, title="Same", tags=[1]))
+    patch = paperless_api.patch("/api/documents/7/")
+
+    data = structured(
+        await call(
+            server, "update_document", {"document_id": 7, "title": "Same", "add_tag_ids": [1]}
+        )
+    )
+
+    assert data["changes"] == []
+    assert not patch.called
+
+
+async def test_update_with_unknown_ids_never_reaches_paperless(
+    server: Server, paperless_api: respx.MockRouter
+) -> None:
+    mock_metadata(paperless_api)
+    document_routes = paperless_api.route(path__startswith="/api/documents/")
+
+    result = await call(
+        server, "update_document", {"document_id": 7, "add_tag_ids": [1, 99], "correspondent_id": 8}
+    )
+
+    assert error_text(result).endswith(
+        "Unknown tag 99, correspondent 8. Look IDs up with the list_* tools; nothing was changed."
+    )
+    assert not document_routes.called
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({}, "No changes requested."),
+        ({"add_tag_ids": [1], "remove_tag_ids": [1]}, "Tag IDs [1] are in both"),
+        ({"correspondent_id": 2, "clear": ["correspondent"]}, "correspondent is both set"),
+    ],
+)
+async def test_update_rejects_invalid_requests(
+    server: Server, paperless_api: respx.MockRouter, arguments: dict[str, Any], message: str
+) -> None:
+    document_routes = paperless_api.route(path__startswith="/api/documents/")
+
+    result = await call(server, "update_document", {"document_id": 7, **arguments})
+
+    assert message in error_text(result)
+    assert "pydantic" not in error_text(result)  # no validator URLs in what the model reads
+    assert not document_routes.called

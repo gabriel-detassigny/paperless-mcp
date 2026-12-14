@@ -160,3 +160,36 @@ async def test_describe_degrades_without_caching_the_failure(
     assert degraded.tags == [Ref(id=1, name=None)]
     assert degraded.correspondent == Ref(id=2, name=None)
     assert recovered.tags == [Ref(id=1, name="Tax")]
+
+
+async def test_unknown_ids(cache: MetadataCache, tags_route: respx.Route) -> None:
+    problems = await cache.unknown_ids(tags=[1, 99], correspondents=[2], document_types=[42])
+
+    assert problems == ["tag 99", "document type 42"]
+
+
+async def test_unknown_ids_refresh_once_for_new_ids(
+    cache: MetadataCache, clock: FakeClock, paperless_api: respx.MockRouter
+) -> None:
+    paperless_api.get("/api/correspondents/").respond(json=page([]))
+    paperless_api.get("/api/document_types/").respond(json=page([]))
+    tags_route = paperless_api.get("/api/tags/")
+    tags_route.side_effect = [
+        respx.MockResponse(json=page([])),
+        respx.MockResponse(json=page([tag(9, "Created a moment ago")])),
+    ]
+    await cache.overview()
+    clock.now += MISS_REFRESH_AFTER
+
+    assert await cache.unknown_ids(tags=[9]) == []
+    assert tags_route.call_count == 2
+
+
+async def test_unknown_ids_defer_to_paperless_when_metadata_fails(
+    cache: MetadataCache, paperless_api: respx.MockRouter
+) -> None:
+    paperless_api.get("/api/tags/").respond(status_code=500)
+    paperless_api.get("/api/correspondents/").respond(json=page([]))
+    paperless_api.get("/api/document_types/").respond(json=page([]))
+
+    assert await cache.unknown_ids(tags=[1]) == []

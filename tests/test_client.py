@@ -1,5 +1,6 @@
 """Unit tests for ``PaperlessClient`` against a respx-mocked Paperless API."""
 
+import json
 import re
 from collections.abc import AsyncIterator
 from datetime import date
@@ -252,6 +253,44 @@ async def test_get_document_returns_content(
     assert doc.content == "VAT 20%: 12.00"
     assert doc.created == date(2026, 9, 15)
     assert doc.tags == [1, 2]
+
+
+async def test_update_document_sends_json_patch(
+    client: PaperlessClient, paperless_api: respx.MockRouter
+) -> None:
+    route = paperless_api.patch("/api/documents/7/").respond(
+        json=document(7, title="New", tags=[2, 4])
+    )
+
+    updated = await client.update_document(7, {"title": "New", "tags": [2, 4]})
+
+    request = route.calls.last.request
+    assert request.headers["content-type"] == "application/json"
+    assert json.loads(request.content) == {"title": "New", "tags": [2, 4]}
+    assert (updated.title, updated.tags) == ("New", [2, 4])
+
+
+async def test_update_document_field_error_reaches_caller(
+    client: PaperlessClient, paperless_api: respx.MockRouter
+) -> None:
+    paperless_api.patch("/api/documents/7/").respond(
+        status_code=400,
+        json={
+            "archive_serial_number": ["Document with this Archive Serial Number already exists."]
+        },
+    )
+
+    with pytest.raises(PaperlessResponseError, match="Archive Serial Number already exists"):
+        await client.update_document(7, {"archive_serial_number": 12})
+
+
+async def test_update_document_not_found(
+    client: PaperlessClient, paperless_api: respx.MockRouter
+) -> None:
+    paperless_api.patch("/api/documents/99/").respond(status_code=404)
+
+    with pytest.raises(PaperlessNotFoundError, match="Document 99 not found"):
+        await client.update_document(99, {"title": "x"})
 
 
 # --------------------------------------------------------------------------- errors

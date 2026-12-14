@@ -7,7 +7,7 @@ extra lookup calls; this cache keeps that from costing three API requests per to
 
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 
 import anyio
@@ -52,11 +52,23 @@ class _Snapshot:
             document_types={d.id: d.name for d in overview.document_types},
         )
 
-    def knows(self, document: DocumentSummary) -> bool:
+    def missing(
+        self,
+        tags: Collection[int],
+        correspondents: Collection[int],
+        document_types: Collection[int],
+    ) -> list[str]:
         return (
-            all(tag in self.tags for tag in document.tags)
-            and (document.correspondent is None or document.correspondent in self.correspondents)
-            and (document.document_type is None or document.document_type in self.document_types)
+            [f"tag {i}" for i in tags if i not in self.tags]
+            + [f"correspondent {i}" for i in correspondents if i not in self.correspondents]
+            + [f"document type {i}" for i in document_types if i not in self.document_types]
+        )
+
+    def knows(self, document: DocumentSummary) -> bool:
+        return not self.missing(
+            document.tags,
+            [document.correspondent] if document.correspondent is not None else [],
+            [document.document_type] if document.document_type is not None else [],
         )
 
 
@@ -98,6 +110,27 @@ class MetadataCache:
             logger.warning("Could not fetch Paperless metadata for names: %s", exc)
             snapshot = None
         return [_describe(document, snapshot) for document in documents]
+
+    async def unknown_ids(
+        self,
+        *,
+        tags: Collection[int] = (),
+        correspondents: Collection[int] = (),
+        document_types: Collection[int] = (),
+    ) -> list[str]:
+        """Problems with IDs that do not exist (or are not visible), e.g. ``"tag 99"``.
+
+        Lets a write be refused with a clear message before it reaches Paperless. If
+        metadata cannot be fetched, returns no problems and leaves validation to Paperless.
+        """
+        try:
+            snapshot = await self._fresh(self._ttl)
+            if snapshot.missing(tags, correspondents, document_types):
+                snapshot = await self._fresh(MISS_REFRESH_AFTER)
+        except PaperlessError as exc:
+            logger.warning("Could not fetch Paperless metadata to check IDs: %s", exc)
+            return []
+        return snapshot.missing(tags, correspondents, document_types)
 
     async def _fresh(self, max_age: float) -> _Snapshot:
         # The lock makes concurrent callers wait for one fetch instead of each starting one.

@@ -164,6 +164,19 @@ class PaperlessClient:
         )
         return _parse(Document, data)
 
+    async def update_document(self, document_id: int, patch: dict[str, Any]) -> Document:
+        """Apply a partial update and return the document as Paperless stored it.
+
+        ``patch`` uses Paperless field names; ``tags``, if present, replaces the whole list.
+        """
+        data = await self._request_json(
+            "PATCH",
+            f"api/documents/{document_id}/",
+            not_found=f"Document {document_id} not found.",
+            json=patch,
+        )
+        return _parse(Document, data)
+
     async def upload_document(self, file: UploadFile, metadata: DocumentUpload) -> str:
         """Upload a validated local file; returns the consumption task's UUID.
 

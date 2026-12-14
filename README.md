@@ -17,11 +17,12 @@ search your document archive, read OCR text, and upload new documents.
 | `get_document_content` | A document's metadata and OCR text, windowed via `offset` / `max_chars`     |
 | `upload_document`      | Upload a local PDF or image (by absolute path) with optional title, correspondent, document type, tags and date |
 | `get_upload_status`    | Follow an upload's background processing; reports the new document ID when done |
+| `update_document`      | Change a document's title, correspondent, type, date or ASN, add/remove tags, or clear fields; returns a before → after list |
 
 Documents in results name their tags, correspondent and document type (`{"id": 12, "name":
 "Invoices"}`), so the model can read them without lookup calls. Names come from a 60-second
-in-memory cache. Only `upload_document` changes anything; every other tool is read-only. Requires Paperless-ngx
-2.16 or newer (REST API version 9).
+in-memory cache. `upload_document` and `update_document` change data; every other tool is
+read-only. Requires Paperless-ngx 2.16 or newer (REST API version 9).
 
 ## Resources
 
@@ -114,6 +115,12 @@ text (an email body, a document's OCR content). The server therefore:
 - never includes the API token in error messages returned to the model.
 
 The upload directory must exist when the server starts. Avoid `/tmp`, which is emptied on reboot.
+
+`update_document` is limited to metadata. It cannot change a document's text, file, owner,
+permissions or custom fields, and it cannot delete anything. Tags are added or removed, never
+replaced, so a partial tag list cannot wipe the rest. Every change is checked before it is
+sent, unknown IDs are refused, and the result lists the previous values so an edit can be
+undone. It is annotated as destructive, which MCP hosts can use to ask for confirmation first.
 
 ## Development
 

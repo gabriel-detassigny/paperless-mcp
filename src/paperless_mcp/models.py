@@ -7,9 +7,9 @@ fields an LLM needs: unknown fields are ignored, which keeps tool output small.
 import html
 import re
 from datetime import date, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, model_validator
 
 
 class _ApiModel(BaseModel):
@@ -188,6 +188,75 @@ class DocumentUpload(BaseModel):
         return data
 
 
+ClearableField = Literal["correspondent", "document_type", "archive_serial_number"]
+
+MAX_ASN = 0xFFFF_FFFF
+"""Largest archive serial number Paperless accepts."""
+
+
+class DocumentChanges(BaseModel):
+    """Requested metadata edits for ``PATCH /api/documents/{id}/``.
+
+    Validated on construction: at least one change, and no contradictions.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    title: Annotated[str, Field(min_length=1, max_length=128)] | None = None
+    correspondent_id: PositiveInt | None = None
+    document_type_id: PositiveInt | None = None
+    created: date | None = None
+    archive_serial_number: Annotated[int, Field(ge=0, le=MAX_ASN)] | None = None
+    add_tag_ids: list[PositiveInt] = Field(default_factory=list)
+    remove_tag_ids: list[PositiveInt] = Field(default_factory=list)
+    clear: list[ClearableField] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        values = (self.title, self.created, *(getattr(self, f) for f in _CLEARED_BY.values()))
+        if all(v is None for v in values) and not (
+            self.add_tag_ids or self.remove_tag_ids or self.clear
+        ):
+            raise ValueError("No changes requested.")
+        if both := sorted(set(self.add_tag_ids) & set(self.remove_tag_ids)):
+            raise ValueError(f"Tag IDs {both} are in both add_tag_ids and remove_tag_ids.")
+        for name in self.clear:
+            if getattr(self, _CLEARED_BY[name]) is not None:
+                raise ValueError(f"{name} is both set and cleared.")
+        return self
+
+    def patch_for(self, current: DocumentSummary) -> dict[str, Any]:
+        """The PATCH body: only fields whose value would actually change."""
+        wanted: dict[str, Any] = {
+            "title": self.title,
+            "correspondent": self.correspondent_id,
+            "document_type": self.document_type_id,
+            "created": self.created,
+            "archive_serial_number": self.archive_serial_number,
+        }
+        wanted = {field: value for field, value in wanted.items() if value is not None}
+        wanted.update(dict.fromkeys(self.clear))
+        patch = {
+            field: value.isoformat() if isinstance(value, date) else value
+            for field, value in wanted.items()
+            if getattr(current, field) != value
+        }
+        # PATCH replaces the whole tag list: send the merged list, never a partial one.
+        tags = [t for t in current.tags if t not in self.remove_tag_ids]
+        tags += [t for t in dict.fromkeys(self.add_tag_ids) if t not in tags]
+        if tags != current.tags:
+            patch["tags"] = tags
+        return patch
+
+
+# Which setter field each `clear` entry contradicts.
+_CLEARED_BY: dict[ClearableField, str] = {
+    "correspondent": "correspondent_id",
+    "document_type": "document_type_id",
+    "archive_serial_number": "archive_serial_number",
+}
+
+
 # --------------------------------------------------------------------------- tool results
 
 
@@ -281,3 +350,36 @@ class MetadataOverview(BaseModel):
     tags: list[Tag]
     correspondents: list[Correspondent]
     document_types: list[DocumentType]
+
+
+class DocumentUpdate(BaseModel):
+    """Result of update_document."""
+
+    document: DocumentInfo = Field(description="The document after the update.")
+    changes: list[str] = Field(
+        description="What changed, as 'field: before -> after'. Empty if nothing differed."
+    )
+
+
+def describe_changes(before: DocumentInfo, after: DocumentInfo) -> list[str]:
+    """Human-readable before/after lines for every field that differs."""
+    changes = [
+        f"{field}: {_show(getattr(before, field))} -> {_show(getattr(after, field))}"
+        for field in ("title", "correspondent", "document_type", "created", "archive_serial_number")
+        if getattr(before, field) != getattr(after, field)
+    ]
+    added = [_show(t) for t in after.tags if t.id not in {b.id for b in before.tags}]
+    removed = [_show(t) for t in before.tags if t.id not in {a.id for a in after.tags}]
+    if added or removed:
+        changes.append("tags: " + ", ".join([f"+{t}" for t in added] + [f"-{t}" for t in removed]))
+    return changes
+
+
+def _show(value: object) -> str:
+    if value is None:
+        return "none"
+    if isinstance(value, Ref):
+        return f"{value.name} ({value.id})" if value.name else f"#{value.id}"
+    if isinstance(value, str):
+        return f'"{value}"'
+    return str(value)

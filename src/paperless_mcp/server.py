@@ -24,16 +24,20 @@ from paperless_mcp.client import PaperlessClient, PaperlessError
 from paperless_mcp.config import Settings
 from paperless_mcp.metadata import DEFAULT_TTL, MetadataCache
 from paperless_mcp.models import (
+    ClearableField,
     Correspondent,
+    DocumentChanges,
     DocumentContent,
     DocumentQuery,
     DocumentSearchResult,
     DocumentType,
+    DocumentUpdate,
     DocumentUpload,
     SortOrder,
     Tag,
     UploadAccepted,
     UploadStatus,
+    describe_changes,
 )
 from paperless_mcp.uploads import SUPPORTED_TYPES, UploadValidationError, validate_upload
 
@@ -48,11 +52,17 @@ IDs. If the {overview_uri} resource is in context, use its IDs instead.
 to read a document's OCR text (paginate long documents with offset).
 - upload_document takes an absolute local file path ({upload_rule}). Paperless processes \
 uploads in the background: poll get_upload_status with the returned task_id until done is \
-true, then use the document_id it reports."""
+true, then use the document_id it reports.
+- update_document edits metadata only (title, correspondent, type, date, ASN, tags), never the \
+text or file. Tags are added or removed, never replaced wholesale. Report its `changes` to the \
+user; they contain the previous values needed to undo."""
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 CREATES = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
+)
+UPDATES = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
 )
 _FINISHED_STATUSES = frozenset({"SUCCESS", "FAILURE", "REVOKED"})
 
@@ -239,6 +249,59 @@ async def upload_document(
     )
 
 
+async def update_document(
+    ctx: PaperlessContext,
+    document_id: Annotated[int, Field(ge=1, description="Document ID.")],
+    title: Annotated[str | None, Field(description="New title.")] = None,
+    correspondent_id: Annotated[int | None, Field(description="New correspondent ID.")] = None,
+    document_type_id: Annotated[int | None, Field(description="New document type ID.")] = None,
+    created: Annotated[date | None, Field(description="New document date, YYYY-MM-DD.")] = None,
+    archive_serial_number: Annotated[
+        int | None, Field(description="New archive serial number (must be unique).")
+    ] = None,
+    add_tag_ids: Annotated[
+        list[int] | None, Field(description="Tag IDs to add; existing tags are kept.")
+    ] = None,
+    remove_tag_ids: Annotated[list[int] | None, Field(description="Tag IDs to remove.")] = None,
+    clear: Annotated[
+        list[ClearableField] | None,
+        Field(description="Fields to unset (an omitted argument means 'leave unchanged')."),
+    ] = None,
+) -> DocumentUpdate:
+    """Change a document's metadata. Only the fields you pass change; returns the updated
+    document and a before -> after list of what changed."""
+    try:
+        changes = DocumentChanges(
+            title=title,
+            correspondent_id=correspondent_id,
+            document_type_id=document_type_id,
+            created=created,
+            archive_serial_number=archive_serial_number,
+            add_tag_ids=add_tag_ids or [],
+            remove_tag_ids=remove_tag_ids or [],
+            clear=clear or [],
+        )
+    except ValidationError as exc:
+        raise ToolError(_validation_message(exc)) from exc
+
+    state = _state(ctx)
+    if unknown := await state.metadata.unknown_ids(
+        tags=changes.add_tag_ids,
+        correspondents=[correspondent_id] if correspondent_id else [],
+        document_types=[document_type_id] if document_type_id else [],
+    ):
+        raise ToolError(
+            f"Unknown {', '.join(unknown)}. Look IDs up with the list_* tools; nothing was changed."
+        )
+
+    with _tool_errors():
+        current = await state.client.get_document(document_id)
+        patch = changes.patch_for(current)
+        updated = await state.client.update_document(document_id, patch) if patch else current
+    before, after = await state.metadata.describe([current, updated])
+    return DocumentUpdate(document=after, changes=describe_changes(before, after))
+
+
 async def get_upload_status(
     ctx: PaperlessContext,
     task_id: Annotated[UUID, Field(description="task_id returned by upload_document.")],
@@ -293,6 +356,13 @@ def _state(ctx: PaperlessContext) -> AppState:
     return ctx.request_context.lifespan_context
 
 
+def _validation_message(exc: ValidationError) -> str:
+    """Pydantic's errors as one readable sentence, without its URLs and input echoes."""
+    return " ".join(
+        str(error["msg"]).removeprefix("Value error, ").rstrip(".") + "." for error in exc.errors()
+    )
+
+
 def _client(ctx: PaperlessContext) -> PaperlessClient:
     return _state(ctx).client
 
@@ -345,6 +415,7 @@ def create_server(settings: Settings) -> MCPServer[AppState]:
     ):
         server.add_tool(tool, annotations=READ_ONLY)
     server.add_tool(upload_document, annotations=CREATES)
+    server.add_tool(update_document, annotations=UPDATES)
 
     server.resource(
         OVERVIEW_URI,
