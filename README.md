@@ -12,13 +12,26 @@ search your document archive, read OCR text, and upload new documents.
 | ---------------------- | --------------------------------------------------------------------------- |
 | `list_tags`            | Tags with IDs and document counts (optional name filter)                    |
 | `list_correspondents`  | Correspondents with IDs, document counts and last correspondence date       |
-| `search_documents`     | Full-text search and/or filter by tags, correspondent, type and date range; returns compact summaries without OCR text |
+| `list_document_types`  | Document types (Invoice, Receipt, ...) with IDs and document counts         |
+| `search_documents`     | Full-text search and/or filter by tags, correspondent, type and date range, sorted by relevance, newest or oldest; returns compact summaries (no OCR text, a short snippet per full-text hit) |
 | `get_document_content` | A document's metadata and OCR text, windowed via `offset` / `max_chars`     |
 | `upload_document`      | Upload a local PDF or image (by absolute path) with optional title, correspondent, document type, tags and date |
 | `get_upload_status`    | Follow an upload's background processing; reports the new document ID when done |
 
-Only `upload_document` changes anything; every other tool is read-only. Requires Paperless-ngx
+Documents in results name their tags, correspondent and document type (`{"id": 12, "name":
+"Invoices"}`), so the model can read them without lookup calls. Names come from a 60-second
+in-memory cache. Only `upload_document` changes anything; every other tool is read-only. Requires Paperless-ngx
 2.16 or newer (REST API version 9).
+
+## Resources
+
+| URI                             | Description                                                     |
+| ------------------------------- | --------------------------------------------------------------- |
+| `paperless://metadata/overview` | JSON with every tag, correspondent and document type and its ID |
+
+Tools are called by the model; resources are context the *user* attaches. In Claude Code, type
+`@paperless:` and pick the overview: the model then filters by ID without spending lookup calls.
+Reads carry a 60-second cache hint for clients on MCP protocol 2026-07-28.
 
 ## Requirements
 
@@ -63,12 +76,14 @@ Register it from the command line:
 
 ```bash
 mkdir -p ~/mcp-inbox
-claude mcp add paperless \
-  -e PAPERLESS_URL=https://paperless.example.com \
-  -e PAPERLESS_TOKEN=your-token \
-  -e PAPERLESS_ALLOWED_UPLOAD_DIR="$HOME/mcp-inbox" \
+claude mcp add paperless --scope user \
   -- uv run --directory /path/to/paperless-mcp paperless-mcp
 ```
+
+`uv run --directory` starts the server from the repository, so it reads the `.env` file there.
+Prefer that over passing `-e PAPERLESS_TOKEN=...`, which stores the token in plain text in
+`~/.claude.json`. The server only runs while a Claude Code session is open: each session starts
+its own process over stdio and stops it on exit, so there is no daemon to manage.
 
 or with a project-scoped `.mcp.json`, as in [`examples/mcp.json`](examples/mcp.json). Claude Code
 expands `${VAR}` from your environment, so the token stays out of the file.
@@ -117,9 +132,10 @@ CI runs the same checks on Python 3.12 and 3.13 for every push and pull request.
 ```
 src/paperless_mcp/
   config.py    # Settings loaded from env via pydantic-settings
-  server.py    # MCP transport layer: builds the MCPServer, registers tools, entry point
+  server.py    # MCP transport layer: builds the MCPServer, registers tools/resources, entry point
   client.py    # async Paperless-ngx HTTP client (no MCP knowledge)
   models.py    # Pydantic models for API data, queries and tool results
+  metadata.py  # short-lived cache that puts names on tag/correspondent/type IDs
   uploads.py   # validation of local files before upload (security boundary)
 examples/      # sample Claude Code .mcp.json
 tests/         # pytest + pytest-asyncio + respx

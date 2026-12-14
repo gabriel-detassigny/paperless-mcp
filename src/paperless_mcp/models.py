@@ -4,8 +4,10 @@ API models parse Paperless JSON responses and deliberately keep only the
 fields an LLM needs: unknown fields are ignored, which keeps tool output small.
 """
 
+import html
+import re
 from datetime import date, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
 
@@ -40,14 +42,25 @@ class Correspondent(_ApiModel):
     last_correspondence: date | None = None
 
 
+class DocumentType(_ApiModel):
+    id: int
+    name: str
+    document_count: int = 0
+
+
+SNIPPET_CHARS = 160
+"""Maximum length of a search snippet: enough to judge relevance, cheap to repeat per hit."""
+
+_HTML_TAG = re.compile(r"<[^>]+>")
+
+
 class SearchHit(_ApiModel):
     """Relevance information Paperless attaches to full-text search results."""
 
     score: float
     rank: int
     highlights: str = Field(
-        default="",
-        description="Content excerpt; matched terms are wrapped in <span> tags.",
+        default="", description="HTML excerpt: <b> around matched terms, entities escaped."
     )
 
 
@@ -102,6 +115,10 @@ SUMMARY_FIELDS = (
 """Fields requested via ``?fields=`` for searches, so Paperless skips sending OCR text."""
 
 
+# A plain alias (not `type X = ...`) so tool schemas inline the enum instead of a $ref.
+SortOrder = Literal["relevance", "newest", "oldest"]
+
+
 class DocumentQuery(BaseModel):
     """Search/filter criteria for ``GET /api/documents/``."""
 
@@ -113,6 +130,7 @@ class DocumentQuery(BaseModel):
     document_type_id: int | None = None
     created_from: date | None = None
     created_to: date | None = None
+    sort: SortOrder | None = None
     page: PositiveInt = 1
     page_size: Annotated[int, Field(ge=1, le=100)] = 25
 
@@ -125,9 +143,11 @@ class DocumentQuery(BaseModel):
         }
         if self.query:
             params["query"] = self.query
-        else:
-            # Full-text queries are ranked by relevance; plain filtering gets newest first.
-            params["ordering"] = "-created"
+        # Default: full-text queries are ranked by relevance, plain filtering is newest first.
+        # Relevance needs a query to rank by; without one it falls back to newest.
+        sort = self.sort or ("relevance" if self.query else "newest")
+        if sort != "relevance" or not self.query:
+            params["ordering"] = "created" if sort == "oldest" else "-created"
         if self.tag_ids:
             params["tags__id__all"] = ",".join(str(t) for t in self.tag_ids)
         if self.correspondent_id is not None:
@@ -171,6 +191,45 @@ class DocumentUpload(BaseModel):
 # --------------------------------------------------------------------------- tool results
 
 
+class Ref(BaseModel):
+    """A tag, correspondent or document type referenced by a document."""
+
+    id: int
+    name: str | None = Field(description="None if the ID is not visible to this token.")
+
+
+class SearchMatch(BaseModel):
+    """Why a document matched a full-text query."""
+
+    score: float = Field(description="Relevance score; higher is better.")
+    snippet: str = Field(description="Plain-text excerpt of the OCR text around the match.")
+
+    @classmethod
+    def from_hit(cls, hit: SearchHit) -> "SearchMatch":
+        return cls(score=hit.score, snippet=plain_snippet(hit.highlights))
+
+
+def plain_snippet(fragment: str) -> str:
+    """Paperless' HTML highlight fragment as short plain text."""
+    text = " ".join(html.unescape(_HTML_TAG.sub("", fragment)).split())
+    return text if len(text) <= SNIPPET_CHARS else text[: SNIPPET_CHARS - 1].rstrip() + "…"
+
+
+class DocumentInfo(BaseModel):
+    """A document's metadata with names resolved, so results read without ID lookups."""
+
+    id: int
+    title: str
+    created: date
+    correspondent: Ref | None = None
+    document_type: Ref | None = None
+    tags: list[Ref] = Field(default_factory=list)
+    archive_serial_number: int | None = None
+    original_file_name: str | None = None
+    page_count: int | None = None
+    match: SearchMatch | None = Field(default=None, description="Set for full-text results.")
+
+
 class DocumentSearchResult(BaseModel):
     """One page of document search results."""
 
@@ -178,13 +237,13 @@ class DocumentSearchResult(BaseModel):
     page: int
     page_size: int
     has_more: bool = Field(description="True if another page of results exists.")
-    documents: list[DocumentSummary]
+    documents: list[DocumentInfo]
 
 
 class DocumentContent(BaseModel):
     """A document's metadata plus a window of its OCR text."""
 
-    document: DocumentSummary
+    document: DocumentInfo
     content: str = Field(description="OCR text, starting at `offset`.")
     offset: NonNegativeInt
     total_chars: int = Field(description="Length of the full OCR text.")
@@ -214,3 +273,11 @@ class UploadStatus(BaseModel):
     message: str | None = Field(
         default=None, description="Result or error reported by Paperless (e.g. duplicate)."
     )
+
+
+class MetadataOverview(BaseModel):
+    """Every tag, correspondent and document type: the ID lookup tables for filtering."""
+
+    tags: list[Tag]
+    correspondents: list[Correspondent]
+    document_types: list[DocumentType]

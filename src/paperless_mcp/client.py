@@ -8,6 +8,7 @@ safe to show to an LLM (they never contain the API token).
 from types import TracebackType
 from typing import Any, Self
 
+import anyio
 import httpx
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
@@ -17,7 +18,9 @@ from paperless_mcp.models import (
     Correspondent,
     Document,
     DocumentQuery,
+    DocumentType,
     DocumentUpload,
+    MetadataOverview,
     Page,
     Tag,
     Task,
@@ -106,8 +109,47 @@ class PaperlessClient:
 
     async def list_correspondents(self, name_contains: str | None = None) -> list[Correspondent]:
         """All correspondents visible to the token, optionally filtered by a name substring."""
+        # Paperless only computes last_correspondence (a per-row MAX aggregate) when asked;
+        # without this flag the field is silently null.
+        params = {**_name_filter(name_contains), "last_correspondence": "true"}
+        return await self._list_all("api/correspondents/", Correspondent, params)
+
+    async def list_document_types(self, name_contains: str | None = None) -> list[DocumentType]:
+        """All document types visible to the token, optionally filtered by a name substring."""
         return await self._list_all(
-            "api/correspondents/", Correspondent, _name_filter(name_contains)
+            "api/document_types/", DocumentType, _name_filter(name_contains)
+        )
+
+    async def metadata_overview(self) -> MetadataOverview:
+        """Tags, correspondents and document types, fetched concurrently.
+
+        Uses an anyio task group, the SDK's own concurrency layer, rather than
+        ``asyncio.TaskGroup``: on Python 3.12 a failing ``asyncio.TaskGroup`` child
+        cancels the parent task in a way that leaks out of the SDK's anyio cancel scopes.
+        """
+        tags: list[Tag] = []
+        correspondents: list[Correspondent] = []
+        document_types: list[DocumentType] = []
+
+        async def fetch_tags() -> None:
+            tags.extend(await self.list_tags())
+
+        async def fetch_correspondents() -> None:
+            correspondents.extend(await self.list_correspondents())
+
+        async def fetch_document_types() -> None:
+            document_types.extend(await self.list_document_types())
+
+        try:
+            async with anyio.create_task_group() as group:
+                group.start_soon(fetch_tags)
+                group.start_soon(fetch_correspondents)
+                group.start_soon(fetch_document_types)
+        except* PaperlessError as failures:
+            # The group cancels the sibling requests; surface the first failure as-is.
+            raise failures.exceptions[0] from None
+        return MetadataOverview(
+            tags=tags, correspondents=correspondents, document_types=document_types
         )
 
     async def search_documents(self, query: DocumentQuery) -> Page[Document]:

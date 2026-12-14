@@ -22,7 +22,7 @@ from paperless_mcp.client import (
     PaperlessResponseError,
 )
 from paperless_mcp.config import Settings
-from paperless_mcp.models import DocumentQuery, DocumentUpload
+from paperless_mcp.models import DocumentQuery, DocumentUpload, SortOrder
 from paperless_mcp.uploads import validate_upload
 from tests.conftest import TOKEN, document, page, tag
 
@@ -102,7 +102,7 @@ async def test_list_tags_name_filter(
 async def test_list_correspondents(
     client: PaperlessClient, paperless_api: respx.MockRouter
 ) -> None:
-    paperless_api.get("/api/correspondents/").respond(
+    route = paperless_api.get("/api/correspondents/").respond(
         json=page(
             [
                 {
@@ -121,6 +121,45 @@ async def test_list_correspondents(
 
     assert correspondent.name == "ACME Hosting"
     assert correspondent.last_correspondence == date(2026, 11, 30)
+    # Opt-in on list requests: without it Paperless returns null for every row.
+    assert route.calls.last.request.url.params["last_correspondence"] == "true"
+
+
+async def test_list_document_types(
+    client: PaperlessClient, paperless_api: respx.MockRouter
+) -> None:
+    route = paperless_api.get("/api/document_types/").respond(
+        json=page([tag(5, "Invoice", 9)])  # same shape as a tag
+    )
+
+    [document_type] = await client.list_document_types("inv")
+
+    assert (document_type.id, document_type.name, document_type.document_count) == (5, "Invoice", 9)
+    assert route.calls.last.request.url.params["name__icontains"] == "inv"
+
+
+async def test_metadata_overview(client: PaperlessClient, paperless_api: respx.MockRouter) -> None:
+    paperless_api.get("/api/tags/").respond(json=page([tag(1, "Tax")]))
+    paperless_api.get("/api/correspondents/").respond(json=page([tag(2, "ACME")]))
+    paperless_api.get("/api/document_types/").respond(json=page([tag(3, "Invoice")]))
+
+    overview = await client.metadata_overview()
+
+    assert [t.name for t in overview.tags] == ["Tax"]
+    assert [c.name for c in overview.correspondents] == ["ACME"]
+    assert [d.name for d in overview.document_types] == ["Invoice"]
+
+
+async def test_metadata_overview_surfaces_one_typed_error(
+    client: PaperlessClient, paperless_api: respx.MockRouter
+) -> None:
+    paperless_api.get("/api/tags/").respond(json=page([]))
+    paperless_api.get("/api/correspondents/").respond(status_code=403)
+    paperless_api.get("/api/document_types/").respond(json=page([]))
+
+    # A bare PaperlessError, not an ExceptionGroup from the TaskGroup.
+    with pytest.raises(PaperlessAuthError, match="lacks permission"):
+        await client.metadata_overview()
 
 
 # --------------------------------------------------------------------------- documents
@@ -181,6 +220,26 @@ async def test_search_documents_without_query_orders_newest_first(
     assert params["ordering"] == "-created"
     assert "query" not in params
     assert result.results == []
+
+
+@pytest.mark.parametrize(
+    ("query", "sort", "ordering"),
+    [
+        ("hosting", None, None),  # relevance: Paperless ranks full-text hits itself
+        ("hosting", "relevance", None),
+        ("hosting", "newest", "-created"),  # "latest N invoices matching ..."
+        ("hosting", "oldest", "created"),
+        (None, None, "-created"),
+        (None, "relevance", "-created"),  # nothing to rank by: fall back to newest
+        (None, "oldest", "created"),
+    ],
+)
+def test_document_query_ordering(
+    query: str | None, sort: SortOrder | None, ordering: str | None
+) -> None:
+    params = DocumentQuery(query=query, sort=sort).to_params()
+
+    assert params.get("ordering") == ordering
 
 
 async def test_get_document_returns_content(

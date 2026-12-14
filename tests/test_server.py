@@ -5,6 +5,7 @@ groups must be entered and exited in the same task, and pytest-asyncio runs
 async-fixture setup and teardown in different tasks.
 """
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -12,16 +13,19 @@ import pytest
 import respx
 from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
-from mcp_types import CallToolResult, TextContent
+from mcp.server.mcpserver.exceptions import ResourceError
+from mcp.shared.exceptions import MCPError
+from mcp_types import INTERNAL_ERROR, CallToolResult, TextContent, TextResourceContents
 
 from paperless_mcp import __version__
 from paperless_mcp.config import Settings
-from paperless_mcp.server import SERVER_NAME, AppState, create_server, main
+from paperless_mcp.server import OVERVIEW_URI, SERVER_NAME, AppState, create_server, main
 from tests.conftest import TOKEN, document, page, tag
 
 READ_ONLY_TOOLS = {
     "list_tags",
     "list_correspondents",
+    "list_document_types",
     "search_documents",
     "get_document_content",
     "get_upload_status",
@@ -78,6 +82,78 @@ async def test_handshake_and_tool_listing(server: Server) -> None:
     assert tools["get_document_content"].input_schema["required"] == ["document_id"]
 
 
+# --------------------------------------------------------------------------- resources
+
+
+def mock_metadata(paperless_api: respx.MockRouter) -> None:
+    paperless_api.get("/api/tags/", name="tags").respond(json=page([tag(1, "Tax", 3)]))
+    paperless_api.get("/api/correspondents/").respond(json=page([tag(2, "ACME", 5)]))
+    paperless_api.get("/api/document_types/").respond(json=page([tag(3, "Invoice", 8)]))
+
+
+async def test_overview_resource_is_listed(server: Server) -> None:
+    async with Client(server) as mcp:
+        [resource] = (await mcp.list_resources()).resources
+        templates = (await mcp.list_resource_templates()).resource_templates
+
+    assert str(resource.uri) == OVERVIEW_URI
+    assert resource.mime_type == "application/json"
+    assert resource.description
+    assert templates == []
+
+
+async def test_read_overview_resource(server: Server, paperless_api: respx.MockRouter) -> None:
+    mock_metadata(paperless_api)
+
+    async with Client(server) as mcp:
+        result = await mcp.read_resource(OVERVIEW_URI)
+
+    [contents] = result.contents
+    assert isinstance(contents, TextResourceContents)
+    assert contents.mime_type == "application/json"
+    assert json.loads(contents.text) == {
+        "tags": [{"id": 1, "name": "Tax", "document_count": 3}],
+        "correspondents": [
+            {"id": 2, "name": "ACME", "document_count": 5, "last_correspondence": None}
+        ],
+        "document_types": [{"id": 3, "name": "Invoice", "document_count": 8}],
+    }
+
+
+async def test_overview_resource_carries_cache_hint(
+    server: Server, paperless_api: respx.MockRouter
+) -> None:
+    mock_metadata(paperless_api)
+
+    async with Client(server) as mcp:
+        assert mcp.protocol_version == "2026-07-28"  # cache hints are a 2026-07-28 feature
+        result = await mcp.read_resource(OVERVIEW_URI)
+
+    assert result.ttl_ms == 60_000
+    assert result.cache_scope == "private"  # depends on what the token may see
+
+
+async def test_overview_resource_error_reaches_client(
+    server: Server, paperless_api: respx.MockRouter
+) -> None:
+    paperless_api.get("/api/tags/").respond(status_code=401)
+    paperless_api.get("/api/correspondents/").respond(json=page([]))
+    paperless_api.get("/api/document_types/").respond(json=page([]))
+
+    async with Client(server) as mcp:
+        with pytest.raises(MCPError) as caught:
+            await mcp.read_resource(OVERVIEW_URI)
+
+    assert caught.value.code == INTERNAL_ERROR
+    assert "check PAPERLESS_TOKEN" in caught.value.message
+    assert TOKEN not in caught.value.message
+
+
+async def test_overview_resource_outside_lifespan(server: Server) -> None:
+    with pytest.raises(ResourceError, match="not running"):
+        await server.read_resource(OVERVIEW_URI)
+
+
 # --------------------------------------------------------------------------- happy paths
 
 
@@ -90,9 +166,19 @@ async def test_list_tags(server: Server, paperless_api: respx.MockRouter) -> Non
 
 
 async def test_search_documents(server: Server, paperless_api: respx.MockRouter) -> None:
-    hit = {"score": 0.5, "highlights": "...", "rank": 0}
+    hit = {
+        "score": 0.5,
+        "highlights": "Cloud <b>hosting</b> &amp; support,\n  November",
+        "note_highlights": None,
+        "rank": 0,
+    }
+    mock_metadata(paperless_api)
     route = paperless_api.get("/api/documents/").respond(
-        json=page([document(7, __search_hit__=hit)], count=3, next_page=2)
+        json=page(
+            [document(7, correspondent=2, document_type=3, tags=[1], __search_hit__=hit)],
+            count=3,
+            next_page=2,
+        )
     )
 
     result = await call(
@@ -106,8 +192,12 @@ async def test_search_documents(server: Server, paperless_api: respx.MockRouter)
     assert data["has_more"] is True
     [doc] = data["documents"]
     assert doc["id"] == 7
-    assert doc["search_hit"]["rank"] == 0
+    assert doc["match"] == {"score": 0.5, "snippet": "Cloud hosting & support, November"}
     assert "content" not in doc
+    # IDs come with names, so the model needs no lookup calls to read the result.
+    assert doc["correspondent"] == {"id": 2, "name": "ACME"}
+    assert doc["document_type"] == {"id": 3, "name": "Invoice"}
+    assert doc["tags"] == [{"id": 1, "name": "Tax"}]
     params = route.calls.last.request.url.params
     assert params["created__gte"] == "2026-07-01"
     assert params["tags__id__all"] == "1"
@@ -128,7 +218,10 @@ async def test_get_document_content_windows_text(
     expected_content: str,
     truncated: bool,
 ) -> None:
-    paperless_api.get("/api/documents/7/").respond(json=document(7, content="0123456789" * 30))
+    mock_metadata(paperless_api)
+    paperless_api.get("/api/documents/7/").respond(
+        json=document(7, content="0123456789" * 30, correspondent=2, tags=[1])
+    )
 
     data = structured(await call(server, "get_document_content", {"document_id": 7, **arguments}))
 
@@ -136,7 +229,36 @@ async def test_get_document_content_windows_text(
     assert data["truncated"] is truncated
     assert data["total_chars"] == 300
     assert data["document"]["id"] == 7
+    assert data["document"]["correspondent"] == {"id": 2, "name": "ACME"}
     assert "content" not in data["document"]  # text appears once, not twice
+
+
+async def test_metadata_is_fetched_once_per_session(
+    server: Server, paperless_api: respx.MockRouter
+) -> None:
+    mock_metadata(paperless_api)
+    paperless_api.get("/api/documents/").respond(json=page([document(7, tags=[1])]))
+
+    async with Client(server) as mcp:
+        for _ in range(3):
+            await mcp.call_tool("search_documents", {})
+        await mcp.read_resource(OVERVIEW_URI)
+
+    assert paperless_api.routes["tags"].call_count == 1  # cached across calls and the resource
+
+
+async def test_search_survives_metadata_failure(
+    server: Server, paperless_api: respx.MockRouter
+) -> None:
+    paperless_api.get("/api/tags/").respond(status_code=403)
+    paperless_api.get("/api/correspondents/").respond(json=page([]))
+    paperless_api.get("/api/document_types/").respond(json=page([]))
+    paperless_api.get("/api/documents/").respond(json=page([document(7, tags=[1])]))
+
+    data = structured(await call(server, "search_documents", {}))
+
+    [doc] = data["documents"]
+    assert doc["tags"] == [{"id": 1, "name": None}]  # results without names beat no results
 
 
 # --------------------------------------------------------------------------- errors

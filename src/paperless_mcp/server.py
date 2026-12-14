@@ -1,4 +1,4 @@
-"""MCP transport layer: builds the ``MCPServer`` and registers tools.
+"""MCP transport layer: builds the ``MCPServer`` and registers tools and resources.
 
 Business logic lives in ``client.py`` (Paperless HTTP API) and ``models.py``
 (domain types); this module only adapts them to the MCP protocol: argument
@@ -6,27 +6,31 @@ schemas, descriptions the LLM reads, and error translation.
 """
 
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import date
 from typing import Annotated, Any
 from uuid import UUID
 
+from mcp.server.caching import CacheHint
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
-from mcp_types import ToolAnnotations
+from mcp.server.mcpserver.exceptions import ResourceError, ToolError
+from mcp_types import Annotations, ToolAnnotations
 from pydantic import Field, ValidationError
 
 from paperless_mcp import __version__
 from paperless_mcp.client import PaperlessClient, PaperlessError
 from paperless_mcp.config import Settings
+from paperless_mcp.metadata import DEFAULT_TTL, MetadataCache
 from paperless_mcp.models import (
     Correspondent,
     DocumentContent,
     DocumentQuery,
     DocumentSearchResult,
+    DocumentType,
     DocumentUpload,
+    SortOrder,
     Tag,
     UploadAccepted,
     UploadStatus,
@@ -37,8 +41,9 @@ SERVER_NAME = "paperless-mcp"
 
 INSTRUCTIONS = """\
 Tools for a Paperless-ngx document archive.
-- Tags, correspondents and document types are referenced by integer ID. Call list_tags and \
-list_correspondents to map names to IDs before filtering; never guess IDs.
+- Tags, correspondents and document types are referenced by integer ID. Call list_tags, \
+list_correspondents and list_document_types to map names to IDs before filtering; never guess \
+IDs. If the {overview_uri} resource is in context, use its IDs instead.
 - search_documents returns compact summaries without document text. Use get_document_content \
 to read a document's OCR text (paginate long documents with offset).
 - upload_document takes an absolute local file path ({upload_rule}). Paperless processes \
@@ -51,6 +56,11 @@ CREATES = ToolAnnotations(
 )
 _FINISHED_STATUSES = frozenset({"SUCCESS", "FAILURE", "REVOKED"})
 
+OVERVIEW_URI = "paperless://metadata/overview"
+# Metadata changes rarely, so clients on the 2026-07-28 protocol may reuse a read for a minute.
+# "private": the content depends on what the Paperless token is allowed to see.
+RESOURCE_CACHE = CacheHint(ttl_ms=int(DEFAULT_TTL * 1000), scope="private")
+
 
 @dataclass(frozen=True, slots=True)
 class AppState:
@@ -58,6 +68,7 @@ class AppState:
 
     client: PaperlessClient
     settings: Settings
+    metadata: MetadataCache
 
 
 # A plain alias, not a PEP 695 `type` statement: the SDK detects Context params by annotation
@@ -90,6 +101,17 @@ async def list_correspondents(
         return await _client(ctx).list_correspondents(name_contains)
 
 
+async def list_document_types(
+    ctx: PaperlessContext,
+    name_contains: Annotated[
+        str | None, Field(description="Case-insensitive substring to filter document type names.")
+    ] = None,
+) -> list[DocumentType]:
+    """List document types (e.g. Invoice, Receipt) with their IDs and document counts."""
+    with _tool_errors():
+        return await _client(ctx).list_document_types(name_contains)
+
+
 async def search_documents(
     ctx: PaperlessContext,
     query: Annotated[
@@ -112,11 +134,20 @@ async def search_documents(
     created_to: Annotated[
         date | None, Field(description="Latest document date (inclusive), YYYY-MM-DD.")
     ] = None,
+    sort: Annotated[
+        SortOrder | None,
+        Field(
+            description=(
+                "Result order by document date. Default: relevance when `query` is set, "
+                "otherwise newest. Use newest with a query for 'latest N matching ...'."
+            )
+        ),
+    ] = None,
     page: Annotated[int, Field(ge=1, description="1-based page number.")] = 1,
     page_size: Annotated[int, Field(ge=1, le=100, description="Results per page.")] = 25,
 ) -> DocumentSearchResult:
-    """Search and filter documents. Returns summaries (no OCR text), newest first unless a
-    full-text query ranks them by relevance."""
+    """Search and filter documents. Returns summaries (no OCR text); full-text hits include a
+    short snippet around the match."""
     criteria = DocumentQuery(
         query=query,
         tag_ids=tag_ids or [],
@@ -124,17 +155,19 @@ async def search_documents(
         document_type_id=document_type_id,
         created_from=created_from,
         created_to=created_to,
+        sort=sort,
         page=page,
         page_size=page_size,
     )
+    state = _state(ctx)
     with _tool_errors():
-        result = await _client(ctx).search_documents(criteria)
+        result = await state.client.search_documents(criteria)
     return DocumentSearchResult(
         total=result.count,
         page=page,
         page_size=page_size,
         has_more=result.next is not None,
-        documents=list(result.results),
+        documents=await state.metadata.describe(result.results),
     )
 
 
@@ -150,15 +183,17 @@ async def get_document_content(
 ) -> DocumentContent:
     """Get a document's metadata and OCR text. Long text is returned in windows: if
     `truncated` is true, call again with a larger `offset`."""
+    state = _state(ctx)
     with _tool_errors():
-        document = await _client(ctx).get_document(document_id)
+        document = await state.client.get_document(document_id)
 
     total = len(document.content)
     if offset > total:
         raise ToolError(f"offset {offset} is beyond the end of the text ({total} characters).")
     window = document.content[offset : offset + max_chars]
+    [info] = await state.metadata.describe([document])
     return DocumentContent(
-        document=document,
+        document=info,
         content=window,
         offset=offset,
         total_chars=total,
@@ -220,6 +255,36 @@ async def get_upload_status(
     )
 
 
+# --------------------------------------------------------------------------- resources
+
+
+@dataclass(slots=True)
+class _StateSlot:
+    """Holds the lifespan state for handlers the SDK cannot inject a Context into.
+
+    Static resources (fixed URI, no template variables) take no arguments at all, so unlike
+    tools they cannot reach ``ctx.request_context.lifespan_context``.
+    """
+
+    current: AppState | None = None
+
+    def get(self) -> AppState:
+        if self.current is None:
+            raise ResourceError("The server is not running.")
+        return self.current
+
+
+def _overview_resource(slot: _StateSlot) -> Callable[[], Awaitable[str]]:
+    async def metadata_overview() -> str:
+        try:
+            overview = await slot.get().metadata.overview()
+        except PaperlessError as exc:
+            raise ResourceError(str(exc)) from exc
+        return overview.model_dump_json()
+
+    return metadata_overview
+
+
 # --------------------------------------------------------------------------- wiring
 
 
@@ -245,31 +310,53 @@ def create_server(settings: Settings) -> MCPServer[AppState]:
     """Build a configured MCP server.
 
     The Paperless client is created in the server *lifespan*: opened once when
-    the server starts, closed on shutdown, and shared by every tool.
+    the server starts, closed on shutdown, and shared by every tool and resource, as is
+    the metadata cache that puts names on the IDs in tool results.
     """
+    slot = _StateSlot()
 
     @asynccontextmanager
     async def lifespan(_: MCPServer[AppState]) -> AsyncIterator[AppState]:
         async with PaperlessClient.from_settings(settings) as client:
-            yield AppState(client=client, settings=settings)
+            slot.current = AppState(
+                client=client, settings=settings, metadata=MetadataCache(client)
+            )
+            try:
+                yield slot.current
+            finally:
+                slot.current = None
 
     upload_dir = settings.allowed_upload_dir
     upload_rule = f"it must be inside {upload_dir}" if upload_dir else "PDF or image"
     server: MCPServer[AppState] = MCPServer(
         name=SERVER_NAME,
         version=__version__,
-        instructions=INSTRUCTIONS.format(upload_rule=upload_rule),
+        instructions=INSTRUCTIONS.format(upload_rule=upload_rule, overview_uri=OVERVIEW_URI),
         lifespan=lifespan,
+        cache_hints={"resources/read": RESOURCE_CACHE},
     )
     for tool in (
         list_tags,
         list_correspondents,
+        list_document_types,
         search_documents,
         get_document_content,
         get_upload_status,
     ):
         server.add_tool(tool, annotations=READ_ONLY)
     server.add_tool(upload_document, annotations=CREATES)
+
+    server.resource(
+        OVERVIEW_URI,
+        name="metadata_overview",
+        title="Paperless metadata overview",
+        description=(
+            "All tags, correspondents and document types with their IDs and document counts. "
+            "Attach it so the model can filter by ID without lookup calls."
+        ),
+        mime_type="application/json",
+        annotations=Annotations(audience=["user", "assistant"]),
+    )(_overview_resource(slot))
     return server
 
 
