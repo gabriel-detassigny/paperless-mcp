@@ -15,11 +15,14 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from paperless_mcp import __version__
 from paperless_mcp.config import Settings
 from paperless_mcp.models import (
+    LABEL_NOUNS,
     Correspondent,
     Document,
     DocumentQuery,
     DocumentType,
     DocumentUpload,
+    LabelDetail,
+    LabelKind,
     MetadataOverview,
     Page,
     Tag,
@@ -36,7 +39,15 @@ tasks endpoint (paginated, renamed fields): update ``get_task`` with it.
 """
 
 _LIST_PAGE_SIZE = 100
+_LABEL_PATHS: dict[LabelKind, str] = {
+    "tag": "api/tags/",
+    "correspondent": "api/correspondents/",
+    "document_type": "api/document_types/",
+}
+_MATCH_NONE = 0
+"""Paperless matching algorithm "None": the label is never assigned automatically."""
 _MAX_DETAIL_CHARS = 300
+_ENDPOINT_NOT_FOUND = "Paperless-ngx API endpoint not found: check PAPERLESS_URL."
 
 
 class PaperlessError(Exception):
@@ -118,6 +129,53 @@ class PaperlessClient:
         """All document types visible to the token, optionally filtered by a name substring."""
         return await self._list_all(
             "api/document_types/", DocumentType, _name_filter(name_contains)
+        )
+
+    async def list_labels(
+        self, kind: LabelKind, name_contains: str | None = None
+    ) -> list[Tag] | list[Correspondent] | list[DocumentType]:
+        """All labels of one kind, optionally filtered by a name substring."""
+        if kind == "tag":
+            return await self.list_tags(name_contains)
+        if kind == "correspondent":
+            return await self.list_correspondents(name_contains)
+        return await self.list_document_types(name_contains)
+
+    async def get_label(self, kind: LabelKind, label_id: int) -> LabelDetail:
+        """One tag, correspondent or document type, with a fresh document count."""
+        data = await self._request_json(
+            "GET", f"{_LABEL_PATHS[kind]}{label_id}/", not_found=_label_not_found(kind, label_id)
+        )
+        return _parse(LabelDetail, data)
+
+    async def create_label(
+        self, kind: LabelKind, name: str, parent_tag_id: int | None = None
+    ) -> LabelDetail:
+        """Create a label that Paperless never assigns automatically (matching "None").
+
+        Paperless' own default ("Any word" with an empty pattern) matches nothing either,
+        but sending "None" explicitly makes the intent visible in its UI.
+        """
+        body: dict[str, Any] = {"name": name, "matching_algorithm": _MATCH_NONE}
+        if parent_tag_id is not None:
+            body["parent"] = parent_tag_id
+        data = await self._request_json("POST", _LABEL_PATHS[kind], json=body)
+        return _parse(LabelDetail, data)
+
+    async def rename_label(self, kind: LabelKind, label_id: int, name: str) -> LabelDetail:
+        """Rename a label; every document using it shows the new name."""
+        data = await self._request_json(
+            "PATCH",
+            f"{_LABEL_PATHS[kind]}{label_id}/",
+            not_found=_label_not_found(kind, label_id),
+            json={"name": name},
+        )
+        return _parse(LabelDetail, data)
+
+    async def delete_label(self, kind: LabelKind, label_id: int) -> None:
+        """Delete a label. Paperless removes it from every document and deletes child tags."""
+        await self._request(
+            "DELETE", f"{_LABEL_PATHS[kind]}{label_id}/", not_found=_label_not_found(kind, label_id)
         )
 
     async def metadata_overview(self) -> MetadataOverview:
@@ -231,10 +289,27 @@ class PaperlessClient:
         method: str,
         path: str,
         *,
-        not_found: str = "Paperless-ngx API endpoint not found: check PAPERLESS_URL.",
+        not_found: str = _ENDPOINT_NOT_FOUND,
         **kwargs: Any,
     ) -> Any:
-        """Send a request; map transport failures and error statuses; decode JSON."""
+        """Send a request (see :meth:`_request`) and decode its JSON body."""
+        response = await self._request(method, path, not_found=not_found, **kwargs)
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise PaperlessResponseError(
+                "Paperless-ngx returned a non-JSON response.", response.status_code
+            ) from exc
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        not_found: str = _ENDPOINT_NOT_FOUND,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Send a request; map transport failures and error statuses to PaperlessErrors."""
         try:
             response = await self._http.request(method, path, **kwargs)
         except httpx.TimeoutException as exc:
@@ -245,15 +320,14 @@ class PaperlessClient:
             ) from exc
 
         _raise_for_status(response, not_found)
-        try:
-            return response.json()
-        except ValueError as exc:
-            raise PaperlessResponseError(
-                "Paperless-ngx returned a non-JSON response.", response.status_code
-            ) from exc
+        return response
 
 
 _TASK_LIST = TypeAdapter(list[Task])
+
+
+def _label_not_found(kind: LabelKind, label_id: int) -> str:
+    return f"{LABEL_NOUNS[kind].capitalize()} {label_id} not found."
 
 
 def _name_filter(name_contains: str | None) -> dict[str, str | int]:

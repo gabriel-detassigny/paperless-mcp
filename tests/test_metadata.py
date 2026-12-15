@@ -80,6 +80,16 @@ async def test_reuses_overview_within_ttl(
     assert tags_route.call_count == 1
 
 
+async def test_invalidate_forces_the_next_read_to_fetch(
+    cache: MetadataCache, tags_route: respx.Route
+) -> None:
+    await cache.overview()
+    cache.invalidate()
+    await cache.overview()
+
+    assert tags_route.call_count == 2
+
+
 async def test_refetches_after_ttl(
     cache: MetadataCache, clock: FakeClock, tags_route: respx.Route
 ) -> None:

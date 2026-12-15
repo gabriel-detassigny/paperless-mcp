@@ -132,6 +132,14 @@ class MetadataCache:
             return []
         return snapshot.missing(tags, correspondents, document_types)
 
+    def invalidate(self) -> None:
+        """Forget the cached overview; call after creating, renaming or deleting a label.
+
+        The next read fetches again, so a label created by one tool call is known
+        (and named) in the next one instead of up to ``ttl`` seconds later.
+        """
+        self._snapshot = None
+
     async def _fresh(self, max_age: float) -> _Snapshot:
         # The lock makes concurrent callers wait for one fetch instead of each starting one.
         async with self._lock:

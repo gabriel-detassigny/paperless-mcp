@@ -23,7 +23,7 @@ from paperless_mcp.client import (
     PaperlessResponseError,
 )
 from paperless_mcp.config import Settings
-from paperless_mcp.models import DocumentQuery, DocumentUpload, SortOrder
+from paperless_mcp.models import DocumentQuery, DocumentUpload, LabelKind, SortOrder
 from paperless_mcp.uploads import validate_upload
 from tests.conftest import TOKEN, document, page, tag
 
@@ -291,6 +291,83 @@ async def test_update_document_not_found(
 
     with pytest.raises(PaperlessNotFoundError, match="Document 99 not found"):
         await client.update_document(99, {"title": "x"})
+
+
+# --------------------------------------------------------------------------- labels
+
+
+@pytest.mark.parametrize(
+    ("kind", "path"),
+    [
+        ("tag", "/api/tags/"),
+        ("correspondent", "/api/correspondents/"),
+        ("document_type", "/api/document_types/"),
+    ],
+)
+async def test_create_label_never_matches_automatically(
+    client: PaperlessClient, paperless_api: respx.MockRouter, kind: LabelKind, path: str
+) -> None:
+    route = paperless_api.post(path).respond(status_code=201, json=tag(9, "New"))
+
+    created = await client.create_label(kind, "New")
+
+    assert json.loads(route.calls.last.request.content) == {"name": "New", "matching_algorithm": 0}
+    assert (created.id, created.name) == (9, "New")
+
+
+async def test_create_tag_with_parent(
+    client: PaperlessClient, paperless_api: respx.MockRouter
+) -> None:
+    route = paperless_api.post("/api/tags/").respond(
+        status_code=201, json={**tag(9, "Child"), "parent": 4, "children": []}
+    )
+
+    created = await client.create_label("tag", "Child", parent_tag_id=4)
+
+    assert json.loads(route.calls.last.request.content)["parent"] == 4
+    assert created.parent == 4
+
+
+async def test_rename_label_patches_only_the_name(
+    client: PaperlessClient, paperless_api: respx.MockRouter
+) -> None:
+    route = paperless_api.patch("/api/correspondents/3/").respond(json=tag(3, "ACME Corp"))
+
+    renamed = await client.rename_label("correspondent", 3, "ACME Corp")
+
+    assert json.loads(route.calls.last.request.content) == {"name": "ACME Corp"}
+    assert renamed.name == "ACME Corp"
+
+
+async def test_get_label_reads_tag_details(
+    client: PaperlessClient, paperless_api: respx.MockRouter
+) -> None:
+    paperless_api.get("/api/tags/4/").respond(
+        json={**tag(4, "Inbox", 2), "is_inbox_tag": True, "parent": None, "children": [tag(5, "x")]}
+    )
+
+    label = await client.get_label("tag", 4)
+
+    assert (label.document_count, label.is_inbox_tag, len(label.children)) == (2, True, 1)
+
+
+async def test_delete_label_accepts_an_empty_response(
+    client: PaperlessClient, paperless_api: respx.MockRouter
+) -> None:
+    route = paperless_api.delete("/api/document_types/3/").respond(status_code=204)
+
+    await client.delete_label("document_type", 3)
+
+    assert route.called
+
+
+async def test_missing_label_names_its_kind(
+    client: PaperlessClient, paperless_api: respx.MockRouter
+) -> None:
+    paperless_api.delete("/api/document_types/99/").respond(status_code=404)
+
+    with pytest.raises(PaperlessNotFoundError, match="Document type 99 not found"):
+        await client.delete_label("document_type", 99)
 
 
 # --------------------------------------------------------------------------- errors

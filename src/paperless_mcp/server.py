@@ -24,6 +24,8 @@ from paperless_mcp.client import PaperlessClient, PaperlessError
 from paperless_mcp.config import Settings
 from paperless_mcp.metadata import DEFAULT_TTL, MetadataCache
 from paperless_mcp.models import (
+    LABEL_NOUNS,
+    MAX_LABEL_NAME,
     ClearableField,
     Correspondent,
     DocumentChanges,
@@ -33,6 +35,9 @@ from paperless_mcp.models import (
     DocumentType,
     DocumentUpdate,
     DocumentUpload,
+    LabelChange,
+    LabelDetail,
+    LabelKind,
     SortOrder,
     Tag,
     UploadAccepted,
@@ -55,13 +60,19 @@ uploads in the background: poll get_upload_status with the returned task_id unti
 true, then use the document_id it reports.
 - update_document edits metadata only (title, correspondent, type, date, ASN, tags), never the \
 text or file. Tags are added or removed, never replaced wholesale. Report its `changes` to the \
-user; they contain the previous values needed to undo."""
+user; they contain the previous values needed to undo.
+- create_label, rename_label and delete_label manage tags, correspondents and document types. \
+Before creating one, check the list_* tools for an existing label with a similar name. \
+delete_label only deletes labels that no document uses."""
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 CREATES = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
 )
 UPDATES = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
+)
+DELETES = ToolAnnotations(
     read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
 )
 _FINISHED_STATUSES = frozenset({"SUCCESS", "FAILURE", "REVOKED"})
@@ -302,6 +313,83 @@ async def update_document(
     return DocumentUpdate(document=after, changes=describe_changes(before, after))
 
 
+LabelKindArg = Annotated[
+    LabelKind, Field(description="Kind of label: tag, correspondent or document_type.")
+]
+LabelIdArg = Annotated[int, Field(ge=1, description="ID of the tag, correspondent or type.")]
+
+
+async def create_label(
+    ctx: PaperlessContext,
+    kind: LabelKindArg,
+    name: Annotated[
+        str, Field(min_length=1, max_length=MAX_LABEL_NAME, description="Name of the new label.")
+    ],
+    parent_tag_id: Annotated[
+        int | None, Field(ge=1, description="Parent tag ID, to nest a new tag. Tags only.")
+    ] = None,
+) -> LabelChange:
+    """Create a tag, correspondent or document type. Refused if one of that kind already has
+    the name (ignoring case). Paperless never assigns it automatically: apply it to documents
+    with update_document."""
+    state = _state(ctx)
+    name = _label_name(name)
+    if parent_tag_id is not None:
+        if kind != "tag":
+            raise ToolError("parent_tag_id only applies to tags; nothing was created.")
+        if unknown := await state.metadata.unknown_ids(tags=[parent_tag_id]):
+            raise ToolError(
+                f"Unknown {unknown[0]}. Look it up with list_tags; nothing was created."
+            )
+
+    with _tool_errors():
+        await _refuse_duplicate(state.client, kind, name)
+        created = await state.client.create_label(kind, name, parent_tag_id)
+    state.metadata.invalidate()
+    return _label_change(kind, created, f'created {LABEL_NOUNS[kind]} "{created.name}"')
+
+
+async def rename_label(
+    ctx: PaperlessContext,
+    kind: LabelKindArg,
+    label_id: LabelIdArg,
+    name: Annotated[
+        str, Field(min_length=1, max_length=MAX_LABEL_NAME, description="The new name.")
+    ],
+) -> LabelChange:
+    """Rename a tag, correspondent or document type, everywhere it is used. Refused if another
+    one of that kind already has the name (ignoring case)."""
+    state = _state(ctx)
+    name = _label_name(name)
+    noun = LABEL_NOUNS[kind]
+    with _tool_errors():
+        current = await state.client.get_label(kind, label_id)
+        if current.name == name:
+            return _label_change(kind, current, f'unchanged: the {noun} is already named "{name}"')
+        await _refuse_duplicate(state.client, kind, name, except_id=label_id)
+        renamed = await state.client.rename_label(kind, label_id, name)
+    state.metadata.invalidate()
+    return _label_change(kind, renamed, f'renamed {noun}: "{current.name}" -> "{renamed.name}"')
+
+
+async def delete_label(
+    ctx: PaperlessContext,
+    kind: LabelKindArg,
+    label_id: LabelIdArg,
+) -> LabelChange:
+    """Delete a tag, correspondent or document type that no document uses. Refused for labels
+    still in use, inbox tags and tags with child tags. Deleted labels cannot be restored, only
+    recreated under a new ID."""
+    state = _state(ctx)
+    with _tool_errors():
+        current = await state.client.get_label(kind, label_id)
+        if blocker := _delete_blocker(kind, current):
+            raise ToolError(f"{blocker}; nothing was deleted.")
+        await state.client.delete_label(kind, label_id)
+    state.metadata.invalidate()
+    return _label_change(kind, current, f'deleted {LABEL_NOUNS[kind]} "{current.name}"')
+
+
 async def get_upload_status(
     ctx: PaperlessContext,
     task_id: Annotated[UUID, Field(description="task_id returned by upload_document.")],
@@ -315,6 +403,60 @@ async def get_upload_status(
         done=task.status in _FINISHED_STATUSES,
         document_id=task.related_document,
         message=task.result,
+    )
+
+
+def _label_name(name: str) -> str:
+    if not (stripped := name.strip()):
+        raise ToolError("The name must not be blank.")
+    return stripped
+
+
+async def _refuse_duplicate(
+    client: PaperlessClient, kind: LabelKind, name: str, *, except_id: int | None = None
+) -> None:
+    """Refuse a name already taken by another label of ``kind``, ignoring case.
+
+    Paperless itself only rejects exact duplicates (per owner), so "Acme" next to "ACME"
+    would otherwise be accepted.
+    """
+    for label in await client.list_labels(kind, name):
+        if label.name.casefold() == name.casefold() and label.id != except_id:
+            raise ToolError(
+                f'{LABEL_NOUNS[kind].capitalize()} "{label.name}" already exists with ID '
+                f"{label.id}; nothing was changed."
+            )
+
+
+def _delete_blocker(kind: LabelKind, label: LabelDetail) -> str | None:
+    """Why deleting ``label`` is refused, or None if it is safe.
+
+    The document count covers documents this token can see, excluding the trash.
+    """
+    described = f'{LABEL_NOUNS[kind].capitalize()} "{label.name}" ({label.id})'
+    if label.is_inbox_tag:
+        return f"{described} is an inbox tag, added to every new document. Unset that in Paperless"
+    if label.document_count:
+        plural = "s" if label.document_count != 1 else ""
+        return (
+            f"{described} is used by {label.document_count} document{plural}. "
+            "Remove it from them with update_document first"
+        )
+    if label.children:
+        return (
+            f"{described} has {len(label.children)} child tag(s), which Paperless would "
+            "delete with it. Delete or move them first"
+        )
+    return None
+
+
+def _label_change(kind: LabelKind, label: LabelDetail, change: str) -> LabelChange:
+    return LabelChange(
+        kind=kind,
+        id=label.id,
+        name=label.name,
+        parent_tag_id=label.parent,
+        change=f"{change} (ID {label.id})",
     )
 
 
@@ -416,6 +558,9 @@ def create_server(settings: Settings) -> MCPServer[AppState]:
         server.add_tool(tool, annotations=READ_ONLY)
     server.add_tool(upload_document, annotations=CREATES)
     server.add_tool(update_document, annotations=UPDATES)
+    server.add_tool(create_label, annotations=CREATES)
+    server.add_tool(rename_label, annotations=UPDATES)
+    server.add_tool(delete_label, annotations=DELETES)
 
     server.resource(
         OVERVIEW_URI,

@@ -18,11 +18,14 @@ search your document archive, read OCR text, and upload new documents.
 | `upload_document`      | Upload a local PDF or image (by absolute path) with optional title, correspondent, document type, tags and date |
 | `get_upload_status`    | Follow an upload's background processing; reports the new document ID when done |
 | `update_document`      | Change a document's title, correspondent, type, date or ASN, add/remove tags, or clear fields; returns a before → after list |
+| `create_label`         | Create a tag (optionally nested under a parent), correspondent or document type |
+| `rename_label`         | Rename a tag, correspondent or document type everywhere it is used          |
+| `delete_label`         | Delete a tag, correspondent or document type that no document uses         |
 
 Documents in results name their tags, correspondent and document type (`{"id": 12, "name":
 "Invoices"}`), so the model can read them without lookup calls. Names come from a 60-second
-in-memory cache. `upload_document` and `update_document` change data; every other tool is
-read-only. Requires Paperless-ngx 2.16 or newer (REST API version 9).
+in-memory cache, refreshed whenever a label tool changes something. `upload_document`,
+`update_document` and the `*_label` tools change data; every other tool is read-only. Requires Paperless-ngx 2.16 or newer (REST API version 9).
 
 ## Resources
 
@@ -121,6 +124,18 @@ permissions or custom fields, and it cannot delete anything. Tags are added or r
 replaced, so a partial tag list cannot wipe the rest. Every change is checked before it is
 sent, unknown IDs are refused, and the result lists the previous values so an edit can be
 undone. It is annotated as destructive, which MCP hosts can use to ask for confirmation first.
+
+The label tools are limited the same way:
+
+- `create_label` refuses a name that already exists for that kind, ignoring case, so "Acme"
+  cannot appear next to "ACME". New labels have no matching rule, so Paperless never assigns
+  them to documents on its own; switch one to "Auto" in the Paperless UI if you want that.
+- `rename_label` refuses a name taken by another label and reports the old name.
+- `delete_label` deletes only labels that no document uses, and never an inbox tag or a tag
+  with child tags (Paperless would delete those children too). Paperless counts only
+  documents the token can see and leaves out the trash: an "unused" tag can still be on a
+  trashed document, or on another user's document if the token is not an admin's, and
+  deleting it removes it there too.
 
 ## Development
 

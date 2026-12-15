@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import respx
 from mcp.client import Client
@@ -29,6 +30,15 @@ READ_ONLY_TOOLS = {
     "search_documents",
     "get_document_content",
     "get_upload_status",
+}
+WRITE_TOOLS = {"upload_document", "update_document", "create_label", "rename_label", "delete_label"}
+# (destructive, idempotent) hints of each tool that changes data.
+WRITE_HINTS = {
+    "upload_document": (False, False),
+    "create_label": (False, False),
+    "update_document": (True, True),
+    "rename_label": (True, True),
+    "delete_label": (True, True),
 }
 TASK_ID = "1f2e3d4c-0000-4000-8000-000000000000"
 
@@ -69,19 +79,17 @@ async def test_handshake_and_tool_listing(server: Server) -> None:
         assert mcp.server_info.version == __version__
         tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
 
-    assert set(tools) == {*READ_ONLY_TOOLS, "upload_document", "update_document"}
+    assert set(tools) == {*READ_ONLY_TOOLS, *WRITE_TOOLS}
     for tool in tools.values():
         assert tool.description
         assert "ctx" not in tool.input_schema["properties"]  # Context must not leak to the LLM
         assert tool.annotations is not None
         assert tool.annotations.read_only_hint is (tool.name in READ_ONLY_TOOLS)
         assert tool.output_schema is not None
-    upload = tools["upload_document"].annotations
-    assert upload is not None
-    assert upload.destructive_hint is False
-    update = tools["update_document"].annotations
-    assert update is not None
-    assert (update.destructive_hint, update.idempotent_hint) == (True, True)
+    for name, hints in WRITE_HINTS.items():
+        annotations = tools[name].annotations
+        assert annotations is not None
+        assert (annotations.destructive_hint, annotations.idempotent_hint) == hints, name
     assert tools["get_document_content"].input_schema["required"] == ["document_id"]
 
 
@@ -115,7 +123,7 @@ async def test_read_overview_resource(server: Server, paperless_api: respx.MockR
     assert isinstance(contents, TextResourceContents)
     assert contents.mime_type == "application/json"
     assert json.loads(contents.text) == {
-        "tags": [{"id": 1, "name": "Tax", "document_count": 3}],
+        "tags": [{"id": 1, "name": "Tax", "document_count": 3, "parent": None}],
         "correspondents": [
             {"id": 2, "name": "ACME", "document_count": 5, "last_correspondence": None}
         ],
@@ -165,7 +173,9 @@ async def test_list_tags(server: Server, paperless_api: respx.MockRouter) -> Non
 
     result = await call(server, "list_tags", {})
 
-    assert structured(result) == {"result": [{"id": 1, "name": "Invoice", "document_count": 4}]}
+    assert structured(result) == {
+        "result": [{"id": 1, "name": "Invoice", "document_count": 4, "parent": None}]
+    }
 
 
 async def test_search_documents(server: Server, paperless_api: respx.MockRouter) -> None:
@@ -535,3 +545,181 @@ async def test_update_rejects_invalid_requests(
     assert message in error_text(result)
     assert "pydantic" not in error_text(result)  # no validator URLs in what the model reads
     assert not document_routes.called
+
+
+# --------------------------------------------------------------------------- labels
+
+
+async def test_create_label(server: Server, paperless_api: respx.MockRouter) -> None:
+    paperless_api.get("/api/correspondents/").respond(json=page([tag(2, "ACME Corp")]))
+    create = paperless_api.post("/api/correspondents/").respond(
+        status_code=201, json=tag(8, "ACME")
+    )
+
+    data = structured(
+        await call(server, "create_label", {"kind": "correspondent", "name": "  ACME "})
+    )
+
+    assert json.loads(create.calls.last.request.content)["name"] == "ACME"
+    assert data == {
+        "kind": "correspondent",
+        "id": 8,
+        "name": "ACME",
+        "parent_tag_id": None,
+        "change": 'created correspondent "ACME" (ID 8)',
+    }
+
+
+async def test_create_label_refuses_a_case_variant_of_an_existing_name(
+    server: Server, paperless_api: respx.MockRouter
+) -> None:
+    paperless_api.get("/api/tags/").respond(json=page([tag(4, "Invoices")]))
+    create = paperless_api.post("/api/tags/")
+
+    result = await call(server, "create_label", {"kind": "tag", "name": "invoices"})
+
+    assert error_text(result).endswith(
+        'Tag "Invoices" already exists with ID 4; nothing was changed.'
+    )
+    assert not create.called
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"kind": "tag", "name": "   "}, "The name must not be blank."),
+        (
+            {"kind": "correspondent", "name": "ACME", "parent_tag_id": 1},
+            "parent_tag_id only applies to tags; nothing was created.",
+        ),
+        (
+            {"kind": "tag", "name": "Child", "parent_tag_id": 99},
+            "Unknown tag 99. Look it up with list_tags; nothing was created.",
+        ),
+    ],
+)
+async def test_create_label_rejects_invalid_requests(
+    server: Server, paperless_api: respx.MockRouter, arguments: dict[str, Any], message: str
+) -> None:
+    mock_metadata(paperless_api)
+    creates = paperless_api.route(method="POST")
+
+    result = await call(server, "create_label", arguments)
+
+    assert error_text(result).endswith(message)
+    assert not creates.called
+
+
+async def test_created_label_is_named_in_the_same_session(
+    server: Server, paperless_api: respx.MockRouter
+) -> None:
+    mock_metadata(paperless_api)
+    before, after = page([tag(1, "Tax")]), page([tag(1, "Tax"), tag(9, "Hosting")])
+    # Metadata fetch, then the duplicate check, then the fetch after creation.
+    paperless_api.routes["tags"].side_effect = [
+        httpx.Response(200, json=body) for body in (before, before, after)
+    ]
+    paperless_api.post("/api/tags/").respond(status_code=201, json=tag(9, "Hosting"))
+    paperless_api.get("/api/documents/7/").respond(json=document(7, tags=[9]))
+
+    async with Client(server) as mcp:
+        await mcp.call_tool("get_document_content", {"document_id": 7})  # caches metadata
+        structured(await mcp.call_tool("create_label", {"kind": "tag", "name": "Hosting"}))
+        result = await mcp.call_tool("get_document_content", {"document_id": 7})
+
+    assert structured(result)["document"]["tags"] == [{"id": 9, "name": "Hosting"}]
+
+
+async def test_rename_label(server: Server, paperless_api: respx.MockRouter) -> None:
+    paperless_api.get("/api/tags/4/").respond(json=tag(4, "invoices"))
+    paperless_api.get("/api/tags/").respond(json=page([tag(4, "invoices")]))
+    rename = paperless_api.patch("/api/tags/4/").respond(json=tag(4, "Invoices"))
+
+    data = structured(
+        await call(server, "rename_label", {"kind": "tag", "label_id": 4, "name": "Invoices"})
+    )
+
+    assert rename.called  # a case-only rename is not a clash with itself
+    assert data["change"] == 'renamed tag: "invoices" -> "Invoices" (ID 4)'
+
+
+async def test_rename_to_the_current_name_skips_the_write(
+    server: Server, paperless_api: respx.MockRouter
+) -> None:
+    paperless_api.get("/api/tags/4/").respond(json=tag(4, "Invoices"))
+    rename = paperless_api.patch("/api/tags/4/")
+
+    data = structured(
+        await call(server, "rename_label", {"kind": "tag", "label_id": 4, "name": "Invoices"})
+    )
+
+    assert data["change"] == 'unchanged: the tag is already named "Invoices" (ID 4)'
+    assert not rename.called
+
+
+async def test_rename_refuses_a_name_taken_by_another_label(
+    server: Server, paperless_api: respx.MockRouter
+) -> None:
+    paperless_api.get("/api/document_types/3/").respond(json=tag(3, "Bill"))
+    paperless_api.get("/api/document_types/").respond(json=page([tag(5, "Invoice")]))
+    rename = paperless_api.patch("/api/document_types/3/")
+
+    result = await call(
+        server, "rename_label", {"kind": "document_type", "label_id": 3, "name": "INVOICE"}
+    )
+
+    assert 'Document type "Invoice" already exists with ID 5' in error_text(result)
+    assert not rename.called
+
+
+async def test_delete_unused_label(server: Server, paperless_api: respx.MockRouter) -> None:
+    paperless_api.get("/api/tags/6/").respond(
+        json={**tag(6, "Old", 0), "parent": 2, "children": []}
+    )
+    delete = paperless_api.delete("/api/tags/6/").respond(status_code=204)
+
+    data = structured(await call(server, "delete_label", {"kind": "tag", "label_id": 6}))
+
+    assert delete.called
+    assert data == {
+        "kind": "tag",
+        "id": 6,
+        "name": "Old",
+        "parent_tag_id": 2,
+        "change": 'deleted tag "Old" (ID 6)',
+    }
+
+
+@pytest.mark.parametrize(
+    ("kind", "body", "message"),
+    [
+        (
+            "correspondent",
+            tag(6, "ACME", 1),
+            'Correspondent "ACME" (6) is used by 1 document. '
+            "Remove it from them with update_document first; nothing was deleted.",
+        ),
+        ("tag", {**tag(6, "Inbox"), "is_inbox_tag": True}, 'Tag "Inbox" (6) is an inbox tag'),
+        (
+            "tag",
+            {**tag(6, "Work"), "children": [tag(7, "Clients")]},
+            'Tag "Work" (6) has 1 child tag(s), which Paperless would delete with it.',
+        ),
+    ],
+)
+async def test_delete_refuses_labels_that_are_not_safe_to_delete(
+    server: Server,
+    paperless_api: respx.MockRouter,
+    kind: str,
+    body: dict[str, Any],
+    message: str,
+) -> None:
+    path = "/api/tags/6/" if kind == "tag" else "/api/correspondents/6/"
+    paperless_api.get(path).respond(json=body)
+    delete = paperless_api.delete(path)
+
+    result = await call(server, "delete_label", {"kind": kind, "label_id": 6})
+
+    assert message in error_text(result)
+    assert error_text(result).endswith("nothing was deleted.")
+    assert not delete.called

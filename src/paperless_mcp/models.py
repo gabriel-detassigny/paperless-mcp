@@ -33,6 +33,7 @@ class Tag(_ApiModel):
     id: int
     name: str
     document_count: int = 0
+    parent: int | None = Field(default=None, description="Parent tag ID, for nested tags.")
 
 
 class Correspondent(_ApiModel):
@@ -97,6 +98,36 @@ class Task(_ApiModel):
     result: str | None = None
     related_document: int | None = None
     date_done: datetime | None = None
+
+
+LabelKind = Literal["tag", "correspondent", "document_type"]
+"""The three kinds of metadata Paperless manages the same way (its "matching models")."""
+
+LABEL_NOUNS: dict[LabelKind, str] = {
+    "tag": "tag",
+    "correspondent": "correspondent",
+    "document_type": "document type",
+}
+
+MAX_LABEL_NAME = 128
+"""Longest name Paperless stores for a tag, correspondent or document type."""
+
+
+class LabelDetail(_ApiModel):
+    """A tag, correspondent or document type from its detail endpoint.
+
+    ``is_inbox_tag``, ``parent`` and ``children`` only exist for tags; they default
+    to "none" for the other kinds.
+    """
+
+    id: int
+    name: str
+    document_count: int = Field(
+        default=0, description="Documents visible to this token; trashed ones are not counted."
+    )
+    is_inbox_tag: bool = False
+    parent: int | None = None
+    children: list[Any] = Field(default_factory=list, description="Child tags (nested objects).")
 
 
 # --------------------------------------------------------------------------- queries
@@ -350,6 +381,16 @@ class MetadataOverview(BaseModel):
     tags: list[Tag]
     correspondents: list[Correspondent]
     document_types: list[DocumentType]
+
+
+class LabelChange(BaseModel):
+    """Result of create_label, rename_label and delete_label."""
+
+    kind: LabelKind
+    id: int
+    name: str
+    parent_tag_id: int | None = None
+    change: str = Field(description="What happened, with the values needed to undo it.")
 
 
 class DocumentUpdate(BaseModel):
