@@ -1,0 +1,9 @@
+# Only pyproject.toml, uv.lock, README.md, LICENSE and src/ are needed to build the image.
+# Everything else stays out of the build context, above all local secrets.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src/
+**/__pycache__

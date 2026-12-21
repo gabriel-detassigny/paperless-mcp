@@ -41,3 +41,28 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --locked
       - run: uv run pytest
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    env:
+      PAPERLESS_URL: http://paperless.invalid
+      PAPERLESS_TOKEN: unused
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t paperless-mcp:ci .
+      - name: Refuses to listen without MCP_AUTH_TOKEN
+        run: |
+          status=0
+          docker run --rm -e PAPERLESS_URL -e PAPERLESS_TOKEN paperless-mcp:ci || status=$?
+          test "$status" -eq 2
+      - name: Serves the health endpoint
+        run: |
+          docker run -d --name smoke -p 127.0.0.1:8000:8000 -e PAPERLESS_URL -e PAPERLESS_TOKEN \
+            -e MCP_AUTH_TOKEN="$(openssl rand -hex 32)" paperless-mcp:ci
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8000/healthz && exit 0
+            sleep 1
+          done
+          docker logs smoke
+          exit 1

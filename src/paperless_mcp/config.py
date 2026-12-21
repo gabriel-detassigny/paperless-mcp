@@ -50,3 +50,32 @@ class Settings(BaseSettings):
         # Canonicalise once at startup so later containment checks compare
         # real, absolute paths (defeats `..` segments and symlink tricks).
         return value.resolve(strict=True) if value is not None else None
+
+
+MIN_AUTH_TOKEN_LENGTH = 32
+
+
+class HttpSettings(BaseSettings):
+    """Secrets for the Streamable HTTP transport, from ``MCP_``-prefixed variables.
+
+    Kept apart from :class:`Settings` because they configure this server's own endpoint,
+    not the connection to Paperless. Host and port are command-line options instead:
+    they are not secret, and a secret on the command line would show up in ``ps``.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="MCP_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+    )
+
+    auth_token: SecretStr | None = Field(
+        default=None,
+        min_length=MIN_AUTH_TOKEN_LENGTH,
+        description=(
+            "Bearer token HTTP clients must send. Required unless the server only listens "
+            "on a loopback address. Generate one with `openssl rand -hex 32`."
+        ),
+    )

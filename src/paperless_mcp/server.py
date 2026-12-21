@@ -5,12 +5,13 @@ Business logic lives in ``client.py`` (Paperless HTTP API) and ``models.py``
 schemas, descriptions the LLM reads, and error translation.
 """
 
+import argparse
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import date
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 from uuid import UUID
 
 from mcp.server.caching import CacheHint
@@ -21,7 +22,14 @@ from pydantic import Field, ValidationError
 
 from paperless_mcp import __version__
 from paperless_mcp.client import PaperlessClient, PaperlessError
-from paperless_mcp.config import Settings
+from paperless_mcp.config import HttpSettings, Settings
+from paperless_mcp.http_transport import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    ConfigurationError,
+    HttpOptions,
+)
+from paperless_mcp.http_transport import serve as serve_http
 from paperless_mcp.metadata import DEFAULT_TTL, MetadataCache
 from paperless_mcp.models import (
     LABEL_NOUNS,
@@ -55,15 +63,19 @@ list_correspondents and list_document_types to map names to IDs before filtering
 IDs. If the {overview_uri} resource is in context, use its IDs instead.
 - search_documents returns compact summaries without document text. Use get_document_content \
 to read a document's OCR text (paginate long documents with offset).
-- upload_document takes an absolute local file path ({upload_rule}). Paperless processes \
-uploads in the background: poll get_upload_status with the returned task_id until done is \
-true, then use the document_id it reports.
+{upload_line}\
 - update_document edits metadata only (title, correspondent, type, date, ASN, tags), never the \
 text or file. Tags are added or removed, never replaced wholesale. Report its `changes` to the \
 user; they contain the previous values needed to undo.
 - create_label, rename_label and delete_label manage tags, correspondents and document types. \
 Before creating one, check the list_* tools for an existing label with a similar name. \
 delete_label only deletes labels that no document uses."""
+
+UPLOAD_INSTRUCTIONS = """\
+- upload_document takes an absolute local file path ({upload_rule}). Paperless processes \
+uploads in the background: poll get_upload_status with the returned task_id until done is \
+true, then use the document_id it reports.
+"""
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 CREATES = ToolAnnotations(
@@ -518,8 +530,12 @@ def _tool_errors() -> Iterator[None]:
         raise ToolError(str(exc)) from exc
 
 
-def create_server(settings: Settings) -> MCPServer[AppState]:
+def create_server(settings: Settings, *, uploads: bool = True) -> MCPServer[AppState]:
     """Build a configured MCP server.
+
+    ``uploads=False`` leaves out upload_document and get_upload_status. Over HTTP the file
+    paths they take refer to the server's filesystem, not the user's, so they only make sense
+    with a deliberately shared folder.
 
     The Paperless client is created in the server *lifespan*: opened once when
     the server starts, closed on shutdown, and shared by every tool and resource, as is
@@ -540,10 +556,11 @@ def create_server(settings: Settings) -> MCPServer[AppState]:
 
     upload_dir = settings.allowed_upload_dir
     upload_rule = f"it must be inside {upload_dir}" if upload_dir else "PDF or image"
+    upload_line = UPLOAD_INSTRUCTIONS.format(upload_rule=upload_rule) if uploads else ""
     server: MCPServer[AppState] = MCPServer(
         name=SERVER_NAME,
         version=__version__,
-        instructions=INSTRUCTIONS.format(upload_rule=upload_rule, overview_uri=OVERVIEW_URI),
+        instructions=INSTRUCTIONS.format(upload_line=upload_line, overview_uri=OVERVIEW_URI),
         lifespan=lifespan,
         cache_hints={"resources/read": RESOURCE_CACHE},
     )
@@ -553,10 +570,11 @@ def create_server(settings: Settings) -> MCPServer[AppState]:
         list_document_types,
         search_documents,
         get_document_content,
-        get_upload_status,
     ):
         server.add_tool(tool, annotations=READ_ONLY)
-    server.add_tool(upload_document, annotations=CREATES)
+    if uploads:
+        server.add_tool(get_upload_status, annotations=READ_ONLY)
+        server.add_tool(upload_document, annotations=CREATES)
     server.add_tool(update_document, annotations=UPDATES)
     server.add_tool(create_label, annotations=CREATES)
     server.add_tool(rename_label, annotations=UPDATES)
@@ -576,19 +594,89 @@ def create_server(settings: Settings) -> MCPServer[AppState]:
     return server
 
 
-def main() -> None:
-    """Console-script entry point: validate config, then serve over stdio."""
+def main(argv: Sequence[str] | None = None) -> None:
+    """Console-script entry point: parse options, validate config, then serve.
+
+    Diagnostics go to stderr: on stdio transport, stdout is the JSON-RPC channel.
+    """
+    args = _parse_args(argv)
     try:
         settings = Settings()
+        http = HttpSettings() if args.transport == "streamable-http" else None
     except ValidationError as exc:
-        # stdout is the JSON-RPC channel on stdio transport: diagnostics go to stderr.
-        print(f"paperless-mcp: invalid configuration\n{exc}", file=sys.stderr)
-        raise SystemExit(2) from exc
+        _exit(f"invalid configuration\n{_config_errors(exc)}")
 
-    if settings.allowed_upload_dir is None:
-        print(
-            "paperless-mcp: warning: PAPERLESS_ALLOWED_UPLOAD_DIR is not set; "
-            "upload_document accepts PDFs and images from anywhere this user can read.",
-            file=sys.stderr,
+    if http is None:
+        if settings.allowed_upload_dir is None:
+            _warn(
+                "PAPERLESS_ALLOWED_UPLOAD_DIR is not set; upload_document accepts PDFs and "
+                "images from anywhere this user can read."
+            )
+        create_server(settings).run(transport="stdio")
+        return
+
+    options = HttpOptions(
+        host=args.host,
+        port=args.port,
+        allowed_hosts=tuple(args.allowed_host),
+        auth_token=http.auth_token,
+    )
+    try:
+        options.check()
+    except ConfigurationError as exc:
+        _exit(str(exc))
+    uploads = settings.allowed_upload_dir is not None
+    if not uploads:
+        _warn(
+            "upload tools are disabled: over HTTP, file paths refer to this server's "
+            "filesystem. Set PAPERLESS_ALLOWED_UPLOAD_DIR to a shared folder to enable them."
         )
-    create_server(settings).run(transport="stdio")
+    serve_http(create_server(settings, uploads=uploads), options)
+
+
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="paperless-mcp", description="MCP server for Paperless-ngx."
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http"),
+        default="stdio",
+        help="stdio (default) for a host that starts this process itself; streamable-http to "
+        "serve MCP over the network at /mcp.",
+    )
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_HOST,
+        help=f"HTTP only: address to listen on (default {DEFAULT_HOST}). Any non-loopback "
+        "address requires MCP_AUTH_TOKEN.",
+    )
+    parser.add_argument(
+        "--port", type=int, default=DEFAULT_PORT, help=f"HTTP only (default {DEFAULT_PORT})."
+    )
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        metavar="HOST[:PORT]",
+        help="HTTP only, repeatable: accept only requests whose Host header matches, e.g. "
+        "mcp.example.com or mcp.example.com:* (DNS rebinding protection).",
+    )
+    return parser.parse_args(argv)
+
+
+def _config_errors(exc: ValidationError) -> str:
+    """One line per invalid setting, without pydantic's input echo (it could be a secret)."""
+    return "\n".join(
+        f"  {'.'.join(str(part) for part in error['loc']) or exc.title}: {error['msg']}"
+        for error in exc.errors()
+    )
+
+
+def _warn(message: str) -> None:
+    print(f"paperless-mcp: warning: {message}", file=sys.stderr)
+
+
+def _exit(message: str) -> NoReturn:
+    print(f"paperless-mcp: {message}", file=sys.stderr)
+    raise SystemExit(2)

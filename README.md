@@ -53,6 +53,7 @@ Configuration is read from environment variables (or a `.env` file in the workin
 | `PAPERLESS_TOKEN`              | yes      | API token (Paperless UI → My Profile → API Auth Token)         |
 | `PAPERLESS_ALLOWED_UPLOAD_DIR` | no       | Restrict uploads to files inside this directory (recommended)  |
 | `PAPERLESS_TIMEOUT`            | no       | Per-request timeout in seconds (default `30`)                  |
+| `MCP_AUTH_TOKEN`               | HTTP     | Bearer token clients must send over HTTP (32+ characters). Required unless listening on loopback only |
 
 ```bash
 cp .env.example .env   # then edit it
@@ -74,6 +75,51 @@ Inspect and call the tools interactively with the [MCP Inspector](https://github
 npx @modelcontextprotocol/inspector uv run paperless-mcp
 ```
 
+### Over HTTP
+
+With `--transport streamable-http` the server listens for MCP at `http://HOST:PORT/mcp`, so one
+deployment can serve hosts on other machines: a shared chat UI, an agent platform, or Claude
+Code on a laptop.
+
+```bash
+export MCP_AUTH_TOKEN=$(openssl rand -hex 32)
+uv run paperless-mcp --transport streamable-http                  # 127.0.0.1:8000
+uv run paperless-mcp --transport streamable-http --host 0.0.0.0 \
+  --allowed-host mcp.example.com                                   # reachable from the network
+```
+
+| Option                    | Default     | Description                                                     |
+| ------------------------- | ----------- | --------------------------------------------------------------- |
+| `--host`                  | `127.0.0.1` | Address to listen on. Any non-loopback address requires `MCP_AUTH_TOKEN` |
+| `--port`                  | `8000`      | Port to listen on                                               |
+| `--allowed-host HOST`     | none        | Repeatable. Reject requests whose `Host` header is not listed (e.g. `mcp.example.com`, `mcp.example.com:*`) |
+
+Clients authenticate with `Authorization: Bearer $MCP_AUTH_TOKEN`; `GET /healthz` is open, for
+load balancers and container health checks. The server is stateless (every request stands
+alone, with plain JSON responses), so it runs behind any reverse proxy and can be scaled to
+several replicas without sticky sessions. Terminate TLS at that proxy: the token must not cross
+a network in clear text.
+
+Over HTTP, `upload_document` and `get_upload_status` are only offered when
+`PAPERLESS_ALLOWED_UPLOAD_DIR` is set: file paths refer to the server's filesystem, not the
+user's, so uploads only make sense from a folder both sides share (e.g. a scanner's output).
+
+### Docker
+
+The image runs the HTTP transport as a non-root user:
+
+```bash
+docker build -t paperless-mcp .
+docker run -d --name paperless-mcp -p 127.0.0.1:8000:8000 --env-file .env paperless-mcp
+```
+
+`--env-file .env` must include `MCP_AUTH_TOKEN`: inside the container the server listens on all
+interfaces, and it refuses to start without a token. `-p 127.0.0.1:8000:8000` publishes the port
+on this machine only; put a TLS reverse proxy in front for remote clients. Options go after the
+image name, e.g. `docker run ... paperless-mcp --transport streamable-http --host 0.0.0.0
+--allowed-host mcp.example.com`. For uploads, mount the shared folder and set
+`PAPERLESS_ALLOWED_UPLOAD_DIR` to its path inside the container.
+
 ## Using it with Claude Code
 
 Register it from the command line:
@@ -91,6 +137,13 @@ its own process over stdio and stops it on exit, so there is no daemon to manage
 
 or with a project-scoped `.mcp.json`, as in [`examples/mcp.json`](examples/mcp.json). Claude Code
 expands `${VAR}` from your environment, so the token stays out of the file.
+
+To use a server running over HTTP instead (on another machine, or in Docker):
+
+```bash
+claude mcp add paperless --scope user --transport http http://127.0.0.1:8000/mcp \
+  --header "Authorization: Bearer $MCP_AUTH_TOKEN"
+```
 
 ### Archiving email attachments
 
@@ -137,6 +190,22 @@ The label tools are limited the same way:
   trashed document, or on another user's document if the token is not an admin's, and
   deleting it removes it there too.
 
+### Over HTTP
+
+stdio needs no authentication: only the host that started the process can talk to it. An HTTP
+endpoint can be reached by anyone on the network, and every caller acts with the server's
+Paperless token. So:
+
+- the server refuses to listen on anything but a loopback address without `MCP_AUTH_TOKEN`,
+  which is compared in constant time and never logged;
+- `--allowed-host` rejects requests for other host names, which blocks DNS rebinding (a web page
+  tricking a browser into calling the server); on loopback this protection is automatic;
+- path-based uploads are off unless an upload folder is configured.
+
+`MCP_AUTH_TOKEN` is one shared secret: everyone who has it is the same Paperless user. That
+suits a single user or a small team that already shares one Paperless account. Per-user
+identity (OAuth, each user acting as themselves in Paperless) is planned.
+
 ## Development
 
 ```bash
@@ -155,11 +224,13 @@ CI runs the same checks on Python 3.12 and 3.13 for every push and pull request.
 src/paperless_mcp/
   config.py    # Settings loaded from env via pydantic-settings
   server.py    # MCP transport layer: builds the MCPServer, registers tools/resources, entry point
+  http_transport.py  # Streamable HTTP: ASGI app, bearer-token check, uvicorn runner
   client.py    # async Paperless-ngx HTTP client (no MCP knowledge)
   models.py    # Pydantic models for API data, queries and tool results
   metadata.py  # short-lived cache that puts names on tag/correspondent/type IDs
   uploads.py   # validation of local files before upload (security boundary)
 examples/      # sample Claude Code .mcp.json
+Dockerfile     # multi-stage image running the HTTP transport
 tests/         # pytest + pytest-asyncio + respx
 ```
 

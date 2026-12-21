@@ -439,7 +439,7 @@ async def test_get_upload_status_rejects_non_uuid(server: Server) -> None:
 
 def test_main_exits_cleanly_on_invalid_config(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exc_info:
-        main()
+        main([])
 
     assert exc_info.value.code == 2
     captured = capsys.readouterr()
